@@ -15,17 +15,28 @@ from pyautd3 import (
     FocusOption,
     SineOption,
     SquareOption,
-    EmitIntensity,
 )
+try:
+    from pyautd3 import EmitIntensity
+except ImportError:  # pyautd3 >= 35 renamed EmitIntensity to Intensity.
+    from pyautd3 import Intensity as EmitIntensity
 from pyautd3.gain import Focus, Null
 
 # from pyautd3_link_soem import SOEM, SOEMOption, Status
-from pyautd3.link.twincat import TwinCAT, RemoteTwinCAT
+try:
+    from pyautd3.link.twincat import TwinCAT, RemoteTwinCAT
+except ImportError:  # pyautd3 >= 38 removed RemoteTwinCAT.
+    from pyautd3.link.twincat import TwinCAT
+
+    RemoteTwinCAT = None
 from pyautd3.utils import Duration
 from pyautd3.modulation import Sine, Static, Square
 from pyautd3 import Group, Device
 from dataclasses import dataclass
-from pyautd3.link.simulator import Simulator
+try:
+    from pyautd3.link.simulator import Simulator
+except ModuleNotFoundError:
+    Simulator = None
 import config
 import math
 
@@ -76,6 +87,8 @@ class AUTDManager:
             self.autd: Controller = Controller.open(geometry, TwinCAT())
             print(self.autd.center)
         elif link == config.LinkType.SIM:
+            if Simulator is None:
+                raise RuntimeError("pyautd3.link.simulator is not available in this pyautd3 version.")
             self.autd: Controller = Controller[Simulator].open(
                 geometry,
                 Simulator("127.0.0.1:8080"),

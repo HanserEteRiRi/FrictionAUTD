@@ -1,7 +1,10 @@
 import numpy as np
 from dataclasses import dataclass
 from enum import Enum, auto
-from pyautd3.link.simulator import Simulator
+try:
+    from pyautd3.link.simulator import Simulator
+except ModuleNotFoundError:
+    Simulator = None
 
 
 class LinkType(Enum):

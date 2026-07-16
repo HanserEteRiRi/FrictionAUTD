@@ -2,14 +2,14 @@
 
 中文：
     这是 FrictionAUTD 的新控制入口。它读取 friction_analyze.py 生成的
-    *_friction_motion.json，把每一帧里的 intensity / cycle_hz / length_mm /
-    height_mm / jitter_mm 转换成 UltraSleep 18 台阵列上的左右同步 GainSTM，
+    *_friction_motion.json，把每一帧里的 intensity / focus_x_mm / length_mm /
+    height_mm 转换成 UltraSleep 18 台阵列上的左右同步 GainSTM，
     并在第一帧触觉发送成功后立刻开始播放同一段音频。
 
 English:
     This is the compact playback controller for FrictionAUTD. It reads the
     *_friction_motion.json produced by friction_analyze.py, maps every frame's
-    intensity / cycle_hz / length_mm / height_mm / jitter_mm to synchronized
+    intensity / focus_x_mm / length_mm / height_mm to synchronized
     left/right GainSTM sequences on UltraSleep's 18-device geometry, and starts
     audio playback immediately after the first haptic frame is sent.
 """
@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import os
 import shutil
 import subprocess
@@ -56,9 +55,13 @@ class MotionFrame:
     cycle_hz: float
     length_mm: float
     height_mm: float
-    jitter_mm: float
     normalized_amplitude: float
-    roughness: float
+    focus_x_mm: float
+    stroke_position_unit: float
+    stroke_direction: float
+    onset_event: bool
+    jitter_mm: float = 0.0
+    roughness: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -131,6 +134,22 @@ class MotionTimeline:
                 dtype=np.float64,
             ),
             "roughness": np.asarray([float(p.get("roughness", 0.0)) for p in curve], dtype=np.float64),
+            "focus_x_mm": np.asarray(
+                [
+                    float(p.get("focus_x_mm", 0.5 * float(p.get("length_mm", 60.0)) * float(p.get("stroke_position_unit", 0.0))))
+                    for p in curve
+                ],
+                dtype=np.float64,
+            ),
+            "stroke_position_unit": np.asarray(
+                [float(p.get("stroke_position_unit", 0.0)) for p in curve],
+                dtype=np.float64,
+            ),
+            "stroke_direction": np.asarray(
+                [float(p.get("stroke_direction", 1.0)) for p in curve],
+                dtype=np.float64,
+            ),
+            "onset_event": np.asarray([1.0 if p.get("onset_event", False) else 0.0 for p in curve], dtype=np.float64),
         }
 
     @classmethod
@@ -149,10 +168,24 @@ class MotionTimeline:
             cycle_hz=sampled["cycle_hz"],
             length_mm=sampled["length_mm"],
             height_mm=sampled["height_mm"],
-            jitter_mm=sampled["jitter_mm"],
             normalized_amplitude=sampled["normalized_amplitude"],
+            focus_x_mm=sampled["focus_x_mm"],
+            stroke_position_unit=float(np.clip(sampled["stroke_position_unit"], -1.0, 1.0)),
+            stroke_direction=1.0 if sampled["stroke_direction"] >= 0.0 else -1.0,
+            onset_event=sampled["onset_event"] >= 0.5,
+            jitter_mm=0.0,
             roughness=sampled["roughness"],
         )
+
+    def sample_many(self, start_s: float, duration_s: float, count: int) -> list[MotionFrame]:
+        """Sample a short future segment for one AUTD GainSTM upload."""
+
+        count = max(1, int(count))
+        if count == 1:
+            return [self.sample(start_s)]
+        duration_s = max(0.0, float(duration_s))
+        times = np.linspace(float(start_s), float(start_s) + duration_s, count, endpoint=False)
+        return [self.sample(float(t)) for t in times]
 
 
 class SoundDeviceAudioPlayer:
@@ -454,6 +487,9 @@ class SimulatedFrictionAUTD:
     English: Use without AUTD hardware; prints current focus parameters on one line.
     """
 
+    def __init__(self, timeline: MotionTimeline) -> None:
+        self.timeline = timeline
+
     def __enter__(self) -> "SimulatedFrictionAUTD":
         print("SIM mode: AUTD hardware is not opened.")
         return self
@@ -465,10 +501,11 @@ class SimulatedFrictionAUTD:
         line = (
             f"\rSIM t={frame.time_s:6.2f}s "
             f"I={round(frame.intensity):3d} "
-            f"cycle={frame.cycle_hz:4.2f}Hz "
+            f"x={frame.focus_x_mm:7.2f}mm "
+            f"dir={frame.stroke_direction:+.0f} "
+            f"onset={'*' if frame.onset_event else ' '} "
             f"length={frame.length_mm:5.1f}mm "
-            f"height={frame.height_mm:5.1f}mm "
-            f"jitter={frame.jitter_mm:4.1f}mm"
+            f"height={frame.height_mm:5.1f}mm"
         )
         print(line, end="", flush=True)
         return True
@@ -485,8 +522,9 @@ class RealFrictionAUTD:
     friction strokes start and move together.
     """
 
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, timeline: MotionTimeline) -> None:
         self.settings = settings
+        self.timeline = timeline
         self.autd = None
         self.realsense: RealSenseTrackerPair | None = None
         self.last_frame: MotionFrame | None = None
@@ -514,12 +552,14 @@ class RealFrictionAUTD:
         if self.autd is None:
             raise RuntimeError("AUTD controller is not opened.")
 
-        timing = choose_stm_timing(frame.cycle_hz, self.settings.preferred_frames)
-        gain_right, gain_left = self._make_gain_stms(frame, timing, audio_time_s)
+        timing = choose_stm_timing(self.settings.update_hz, self.settings.preferred_frames)
+        segment_duration_s = 1.0 / max(1e-6, timing.cycle_hz)
+        frames = self.timeline.sample_many(audio_time_s, segment_duration_s, timing.frame_count)
+        gain_right, gain_left = self._make_gain_stms(frames, timing)
         ok = self._send_gains(
             gain_right,
             gain_left,
-            label=f"t={frame.time_s:.2f}s I={round(frame.intensity)}",
+            label=f"t={frame.time_s:.2f}s I={round(frame.intensity)} x={frame.focus_x_mm:.1f}",
         )
         if ok:
             self.last_frame = frame
@@ -539,7 +579,7 @@ class RealFrictionAUTD:
             self.autd = None
             print("AUTD stopped.")
 
-    def _make_gain_stms(self, frame: MotionFrame, timing: StmTiming, audio_time_s: float) -> tuple[Any, Any]:
+    def _make_gain_stms(self, frames: list[MotionFrame], timing: StmTiming) -> tuple[Any, Any]:
         import config
         from pyautd3 import Focus, FocusOption, GainSTM, GainSTMMode, GainSTMOption, Hz
         try:
@@ -547,33 +587,21 @@ class RealFrictionAUTD:
         except ImportError:  # EmitIntensity was renamed to Intensity in pyautd3 >= 35.
             from pyautd3 import Intensity as EmitIntensity
 
-        intensity = int(round(frame.intensity * self.settings.intensity_scale))
-        intensity = min(self.settings.max_intensity, max(0, intensity))
-
-        z = self.settings.base_z_mm + max(1.0, frame.height_mm)
-        half_length = max(1.0, frame.length_mm) / 2.0
-        jitter = max(0.0, frame.jitter_mm)
-        phase0 = 2.0 * math.pi * timing.cycle_hz * max(0.0, audio_time_s)
         detected_paths = self._current_realsense_paths(config)
 
         gains_right = []
         gains_left = []
-        for i in range(timing.frame_count):
-            theta = phase0 + 2.0 * math.pi * i / timing.frame_count
-
-            # 中文：cos 轨迹在左右端点速度为 0，模拟摩擦来回运动的加减速。
-            # English: Cosine motion has zero velocity at endpoints, matching rubbing strokes.
-            x = -half_length * math.cos(theta)
-
-            # 中文：jitter 用平滑正弦扰动表示粗糙摩擦，不使用逐帧随机跳变。
-            # English: Smooth sinusoidal jitter represents roughness without random frame jumps.
-            y = jitter * (0.65 * math.sin(3.0 * theta) + 0.35 * math.sin(7.0 * theta + 0.7))
+        for frame in frames:
+            intensity = int(round(frame.intensity * self.settings.intensity_scale))
+            intensity = min(self.settings.max_intensity, max(0, intensity))
+            z = self.settings.base_z_mm + max(1.0, frame.height_mm)
+            x = float(frame.focus_x_mm)
             if detected_paths is None:
                 point_right = (
                     np.array(
                         [
                             self.settings.right_center_x_mm + x,
-                            self.settings.right_center_y_mm + y,
+                            self.settings.right_center_y_mm,
                             z,
                         ],
                         dtype=np.float64,
@@ -584,7 +612,7 @@ class RealFrictionAUTD:
                     np.array(
                         [
                             self.settings.left_center_x_mm + x,
-                            self.settings.left_center_y_mm + y,
+                            self.settings.left_center_y_mm,
                             z,
                         ],
                         dtype=np.float64,
@@ -593,8 +621,8 @@ class RealFrictionAUTD:
                 )
             else:
                 path_right, path_left = detected_paths
-                point_right = friction_point_on_polyline(path_right, theta, frame.length_mm, jitter)
-                point_left = friction_point_on_polyline(path_left, theta, frame.length_mm, jitter)
+                point_right = friction_point_on_polyline(path_right, frame.stroke_position_unit, frame.length_mm)
+                point_left = friction_point_on_polyline(path_left, frame.stroke_position_unit, frame.length_mm)
             option = FocusOption(intensity=EmitIntensity(intensity))
             gains_right.append(Focus(point_right, option=option))
             gains_left.append(Focus(point_left, option=option))
@@ -655,7 +683,7 @@ def valid_realsense_path(positions: list[np.ndarray]) -> np.ndarray | None:
     return path[:, :3]
 
 
-def friction_point_on_polyline(path: np.ndarray, theta: float, stroke_length_mm: float, jitter_mm: float) -> np.ndarray:
+def friction_point_on_polyline(path: np.ndarray, stroke_position_unit: float, stroke_length_mm: float) -> np.ndarray:
     deltas = np.diff(path, axis=0)
     segment_lengths = np.linalg.norm(deltas, axis=1)
     valid = segment_lengths > 1e-6
@@ -670,20 +698,12 @@ def friction_point_on_polyline(path: np.ndarray, theta: float, stroke_length_mm:
 
     stroke = min(max(1.0, float(stroke_length_mm)), total_length)
     center_s = 0.5 * total_length
-    s = np.clip(center_s - 0.5 * stroke * math.cos(theta), 0.0, total_length)
+    position_unit = float(np.clip(stroke_position_unit, -1.0, 1.0))
+    s = np.clip(center_s + 0.5 * stroke * position_unit, 0.0, total_length)
     index = min(np.searchsorted(cumulative, s, side="right") - 1, len(segment_lengths) - 1)
     local_s = s - cumulative[index]
     ratio = local_s / segment_lengths[index]
-    point = start_points[index] + deltas[index] * ratio
-
-    tangent = deltas[index] / segment_lengths[index]
-    normal = np.array([-tangent[1], tangent[0], 0.0], dtype=np.float64)
-    normal_length = np.linalg.norm(normal)
-    if normal_length > 1e-6:
-        normal /= normal_length
-        jitter = jitter_mm * (0.65 * math.sin(3.0 * theta) + 0.35 * math.sin(7.0 * theta + 0.7))
-        point = point + normal * jitter
-    return point
+    return start_points[index] + deltas[index] * ratio
 
 
 def parse_args() -> argparse.Namespace:
@@ -898,7 +918,7 @@ def run_playback(
     audio_player: SoundDeviceAudioPlayer | AfplayAudioPlayer | None,
 ) -> None:
     controller: RealFrictionAUTD | SimulatedFrictionAUTD
-    controller = SimulatedFrictionAUTD() if settings.mode == "simulate" else RealFrictionAUTD(settings)
+    controller = SimulatedFrictionAUTD(timeline) if settings.mode == "simulate" else RealFrictionAUTD(settings, timeline)
 
     audio_duration = None if audio_player is None else audio_player.duration_s
     run_duration = compute_run_duration(settings, timeline, audio_duration)
