@@ -5,6 +5,8 @@ from pyautd3 import (
     AUTD3,
     Silencer,
     Controller,
+    SenderOption,
+    SpinSleeper,
     EulerAngles,
     rad,
     Hz,
@@ -48,7 +50,7 @@ import math
 
 
 class AUTDManager:
-    def __init__(self, link="TwinCAT", enable_silencer=False):
+    def __init__(self, link="TwinCAT", enable_silencer=False, response_timeout_ms=1000):
         self.n_device = config.N_DEVICE
         w, h, l = AUTD3.DEVICE_WIDTH, AUTD3.DEVICE_HEIGHT, 5.08
 
@@ -84,7 +86,16 @@ class AUTDManager:
             AUTD3([x2, y02, z02], EulerAngles.XYZ(theta02, theta0, theta0)),
         ]
         if link == config.LinkType.TC:
-            self.autd: Controller = Controller.open(geometry, TwinCAT())
+            sender_option = SenderOption(
+                timeout=Duration.from_millis(max(1, int(response_timeout_ms)))
+            )
+            self.autd: Controller = Controller.open_with_option(
+                geometry,
+                TwinCAT(),
+                sender_option,
+                SpinSleeper(),
+            )
+            print(f"AUTD transport: TwinCAT response_timeout={int(response_timeout_ms)}ms")
             print(self.autd.center)
         elif link == config.LinkType.SIM:
             if Simulator is None:

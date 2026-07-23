@@ -23,7 +23,6 @@ import shutil
 import subprocess
 import threading
 import time
-import wave
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -40,6 +39,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = SCRIPT_DIR.parent
 DEFAULT_CONFIG_PATH = SCRIPT_DIR / "config.toml"
 ULTRASOUND_FREQ_HZ = 40_000
+MAX_AUTD_INTENSITY = 255
 
 
 @dataclass(frozen=True)
@@ -83,15 +83,22 @@ class Settings:
     motion_json: Path
     audio_wav: Path
     mode: str
+    experiment_mode: int
+    autd_start_delay_s: float
     start_s: float
     duration_s: float
     update_hz: float
     sync_audio: bool
+    loop_enabled: bool
+    loop_interval_s: float
     preferred_frames: int
-    intensity_scale: float
-    max_intensity: int
+    stroke_distance_mm: float
+    active_side: str
     max_consecutive_failures: int
+    response_timeout_ms: int
+    expected_send_latency_s: float
     base_z_mm: float
+    fixed_arm_z_mm: float
     right_center_x_mm: float
     right_center_y_mm: float
     left_center_x_mm: float
@@ -101,6 +108,7 @@ class Settings:
     audio_backend: str
     audio_device: int | str | None
     audio_volume: float
+    audio_pan: float
 
 
 _SEND_SLOW_WARNING_PRINTED = False
@@ -201,17 +209,21 @@ class SoundDeviceAudioPlayer:
         *,
         device: int | str | None,
         volume: float,
+        pan: float,
     ) -> None:
         self.wav_path = wav_path
         self.device = normalize_audio_device(device)
         self.volume = max(0.0, float(volume))
+        self.pan = float(np.clip(pan, -1.0, 1.0))
         self.samples: np.ndarray | None = None
         self.sample_rate = 0
         self.source_channels = 0
         self.output_channels = 0
+        self.output_latency_s = 0.0
         self.position = 0
         self.stream = None
         self.finished = threading.Event()
+        self.finished_queued_at: float | None = None
         self.lock = threading.Lock()
 
     def __enter__(self) -> "SoundDeviceAudioPlayer":
@@ -221,6 +233,7 @@ class SoundDeviceAudioPlayer:
             raise RuntimeError("sounddevice is required for synchronized audio playback.") from exc
 
         samples, self.sample_rate, self.source_channels = load_wav_pcm(self.wav_path)
+        source_sample_rate = self.sample_rate
         device_info = sd.query_devices(self.device, "output")
         max_channels = int(device_info["max_output_channels"])
         if max_channels <= 0:
@@ -228,6 +241,22 @@ class SoundDeviceAudioPlayer:
 
         self.output_channels = 2 if max_channels >= 2 else 1
         self.samples = adapt_channels(samples, self.output_channels)
+        try:
+            sd.check_output_settings(
+                device=self.device,
+                channels=self.output_channels,
+                dtype="float32",
+                samplerate=self.sample_rate,
+            )
+        except sd.PortAudioError:
+            output_sample_rate = int(round(float(device_info["default_samplerate"])))
+            self.samples = resample_audio(
+                self.samples,
+                source_sample_rate=self.sample_rate,
+                output_sample_rate=output_sample_rate,
+            )
+            self.sample_rate = output_sample_rate
+        self.samples = apply_stereo_pan(self.samples, self.pan)
         self.samples = np.clip(self.samples * self.volume, -1.0, 1.0).astype(np.float32)
 
         self.stream = sd.OutputStream(
@@ -236,14 +265,17 @@ class SoundDeviceAudioPlayer:
             dtype="float32",
             device=self.device,
             blocksize=2048,
-            latency="high",
+            latency="low",
             callback=self._callback,
         )
+        self.output_latency_s = float(self.stream.latency)
         print(
             "Audio ready:",
             f"device={device_info['name']}",
-            f"sample_rate={self.sample_rate}",
+            f"sample_rate={source_sample_rate}->{self.sample_rate}",
             f"channels={self.source_channels}->{self.output_channels}",
+            f"pan={self.pan:+.2f}",
+            f"latency={self.output_latency_s:.3f}s",
             f"frames={len(self.samples)}",
         )
         return self
@@ -269,6 +301,7 @@ class SoundDeviceAudioPlayer:
         with self.lock:
             start_frame = int(round(max(0.0, offset_s) * self.sample_rate))
             self.position = min(start_frame, 0 if self.samples is None else len(self.samples))
+            self.finished_queued_at = None
             self.finished.clear()
         self.stream.start()
         print(f"Audio started at {offset_s:.3f}s.")
@@ -287,6 +320,8 @@ class SoundDeviceAudioPlayer:
         samples = self.samples
         if samples is None:
             outdata.fill(0.0)
+            if self.finished_queued_at is None:
+                self.finished_queued_at = time.perf_counter()
             self.finished.set()
             return
 
@@ -298,6 +333,8 @@ class SoundDeviceAudioPlayer:
                 self.position += count
             if count < frames:
                 outdata[count:] = 0.0
+                if self.finished_queued_at is None:
+                    self.finished_queued_at = time.perf_counter()
                 self.finished.set()
 
 
@@ -487,7 +524,8 @@ class SimulatedFrictionAUTD:
     English: Use without AUTD hardware; prints current focus parameters on one line.
     """
 
-    def __init__(self, timeline: MotionTimeline) -> None:
+    def __init__(self, settings: Settings, timeline: MotionTimeline) -> None:
+        self.settings = settings
         self.timeline = timeline
 
     def __enter__(self) -> "SimulatedFrictionAUTD":
@@ -498,13 +536,14 @@ class SimulatedFrictionAUTD:
         self.close()
 
     def send(self, frame: MotionFrame, _audio_time_s: float) -> bool:
+        x = 0.5 * self.settings.stroke_distance_mm * frame.stroke_position_unit
         line = (
             f"\rSIM t={frame.time_s:6.2f}s "
-            f"I={round(frame.intensity):3d} "
-            f"x={frame.focus_x_mm:7.2f}mm "
+            f"I={MAX_AUTD_INTENSITY:3d} "
+            f"x={x:7.2f}mm "
             f"dir={frame.stroke_direction:+.0f} "
             f"onset={'*' if frame.onset_event else ' '} "
-            f"length={frame.length_mm:5.1f}mm "
+            f"length={self.settings.stroke_distance_mm:5.1f}mm "
             f"height={frame.height_mm:5.1f}mm"
         )
         print(line, end="", flush=True)
@@ -529,6 +568,8 @@ class RealFrictionAUTD:
         self.realsense: RealSenseTrackerPair | None = None
         self.last_frame: MotionFrame | None = None
         self.last_timing: StmTiming | None = None
+        self.send_latency_s = settings.expected_send_latency_s
+        self.send_observations = 0
         self.realsense_fallback_warned = False
 
     def __enter__(self) -> "RealFrictionAUTD":
@@ -536,7 +577,10 @@ class RealFrictionAUTD:
         from autd_manager import AUTDManager
 
         try:
-            self.autd = AUTDManager(link=config.LINK)
+            self.autd = AUTDManager(
+                link=config.LINK,
+                response_timeout_ms=self.settings.response_timeout_ms,
+            )
             if self.settings.realsense_enabled:
                 self.realsense = RealSenseTrackerPair(self.settings.realsense_startup_timeout_s)
                 self.realsense.__enter__()
@@ -552,19 +596,38 @@ class RealFrictionAUTD:
         if self.autd is None:
             raise RuntimeError("AUTD controller is not opened.")
 
-        timing = choose_stm_timing(self.settings.update_hz, self.settings.preferred_frames)
+        segment_duration_s = (1.0 / self.settings.update_hz) + self.send_latency_s
+        timing = choose_stm_timing(
+            1.0 / max(1e-6, segment_duration_s),
+            self.settings.preferred_frames,
+        )
         segment_duration_s = 1.0 / max(1e-6, timing.cycle_hz)
         frames = self.timeline.sample_many(audio_time_s, segment_duration_s, timing.frame_count)
         gain_right, gain_left = self._make_gain_stms(frames, timing)
         ok = self._send_gains(
             gain_right,
             gain_left,
-            label=f"t={frame.time_s:.2f}s I={round(frame.intensity)} x={frame.focus_x_mm:.1f}",
+            label=(
+                f"t={frame.time_s:.2f}s "
+                f"I={MAX_AUTD_INTENSITY} "
+                f"x={0.5 * self.settings.stroke_distance_mm * frame.stroke_position_unit:.1f}"
+            ),
         )
         if ok:
             self.last_frame = frame
             self.last_timing = timing
         return ok
+
+    def observe_send_duration(self, duration_s: float) -> None:
+        duration_s = max(0.0, float(duration_s))
+        self.send_observations += 1
+        self.send_latency_s = 0.7 * self.send_latency_s + 0.3 * duration_s
+        if self.send_observations == 1:
+            print(
+                "AUTD sync calibrated:",
+                f"measured_send={duration_s:.3f}s",
+                f"prediction={self.send_latency_s:.3f}s",
+            )
 
     def close(self) -> None:
         if self.realsense is not None:
@@ -572,11 +635,18 @@ class RealFrictionAUTD:
             self.realsense = None
         if self.autd is None:
             return
+        autd = self.autd
+        self.autd = None
         try:
-            self.autd.stop()
+            try:
+                autd.stop()
+            except Exception as exc:  # noqa: BLE001 - cleanup must still close TwinCAT.
+                print(f"\nAUTD stop warning: {exc}")
         finally:
-            self.autd.close()
-            self.autd = None
+            try:
+                autd.close()
+            except Exception as exc:  # noqa: BLE001 - report cleanup transport errors.
+                print(f"\nAUTD close warning: {exc}")
             print("AUTD stopped.")
 
     def _make_gain_stms(self, frames: list[MotionFrame], timing: StmTiming) -> tuple[Any, Any]:
@@ -592,11 +662,9 @@ class RealFrictionAUTD:
         gains_right = []
         gains_left = []
         for frame in frames:
-            intensity = int(round(frame.intensity * self.settings.intensity_scale))
-            intensity = min(self.settings.max_intensity, max(0, intensity))
-            z = self.settings.base_z_mm + max(1.0, frame.height_mm)
-            x = float(frame.focus_x_mm)
+            x = 0.5 * self.settings.stroke_distance_mm * frame.stroke_position_unit
             if detected_paths is None:
+                z = self.settings.fixed_arm_z_mm
                 point_right = (
                     np.array(
                         [
@@ -621,12 +689,21 @@ class RealFrictionAUTD:
                 )
             else:
                 path_right, path_left = detected_paths
-                point_right = friction_point_on_polyline(path_right, frame.stroke_position_unit, frame.length_mm)
-                point_left = friction_point_on_polyline(path_left, frame.stroke_position_unit, frame.length_mm)
-            option = FocusOption(intensity=EmitIntensity(intensity))
+                point_right = friction_point_on_polyline(
+                    path_right,
+                    frame.stroke_position_unit,
+                    self.settings.stroke_distance_mm,
+                )
+                point_left = friction_point_on_polyline(
+                    path_left,
+                    frame.stroke_position_unit,
+                    self.settings.stroke_distance_mm,
+                )
+            option = FocusOption(intensity=EmitIntensity(MAX_AUTD_INTENSITY))
             gains_right.append(Focus(point_right, option=option))
             gains_left.append(Focus(point_left, option=option))
 
+        # Match UltraSleep: full phase/intensity STM with maximum focus intensity.
         stm_option = GainSTMOption(mode=GainSTMMode.PhaseIntensityFull)
         return (
             GainSTM(gains=gains_right, config=timing.cycle_hz * Hz, option=stm_option),
@@ -654,16 +731,21 @@ class RealFrictionAUTD:
 
     def _send_gains(self, gain_right: Any, gain_left: Any, *, label: str) -> bool:
         from pyautd3 import Static
+        from pyautd3.gain import Null
 
         assert self.autd is not None
-        for attempt in range(1, 4):
-            try:
-                self.autd.perform_double_irradiate(g1=gain_right, g2=gain_left, m=Static())
-                return True
-            except Exception as exc:  # noqa: BLE001 - pyautd3 raises several transport exceptions.
-                print(f"\nAUTD send failed ({attempt}/3) {label}: {exc}")
-                time.sleep(0.03)
-        return False
+        right_output = Null() if self.settings.active_side == "left" else gain_right
+        left_output = Null() if self.settings.active_side == "right" else gain_left
+        try:
+            self.autd.perform_double_irradiate(
+                g1=right_output,
+                g2=left_output,
+                m=Static(),
+            )
+            return True
+        except Exception as exc:  # noqa: BLE001 - pyautd3 raises several transport exceptions.
+            print(f"\nAUTD send failed {label}: {exc}")
+            return False
 
 
 def valid_realsense_path(positions: list[np.ndarray]) -> np.ndarray | None:
@@ -710,6 +792,14 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Read friction_motion.json, drive AUTD focus motion, and play audio in sync.",
     )
+    parser.add_argument(
+        "experiment_mode",
+        nargs="?",
+        type=int,
+        choices=(1, 2, 3, 4),
+        default=3,
+        help="1=audio only, 2=AUTD only, 3=synchronized, 4=AUTD delayed 500 ms.",
+    )
     parser.add_argument("--config", default=str(DEFAULT_CONFIG_PATH), help="TOML config path.")
     parser.add_argument("--mode", choices=["real", "simulate"], default="", help="Override config playback.mode.")
     parser.add_argument("--json", default="", help="Override config paths.motion_json.")
@@ -717,6 +807,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--start-s", type=float, default=None, help="Override playback.start_s.")
     parser.add_argument("--duration-s", type=float, default=None, help="Override playback.duration_s.")
     parser.add_argument("--no-audio", action="store_true", help="Run haptics without synchronized audio.")
+    parser.add_argument("--no-loop", action="store_true", help="Play once instead of repeating.")
     parser.add_argument("--realsense", dest="realsense", action="store_true", default=None, help="Force RealSense tracking on.")
     parser.add_argument("--no-realsense", dest="realsense", action="store_false", help="Run without RealSense tracking.")
     parser.add_argument("--list-audio-devices", action="store_true", help="Print sounddevice output devices.")
@@ -749,23 +840,38 @@ def load_settings(args: argparse.Namespace) -> Settings:
     if mode not in {"real", "simulate"}:
         raise SystemExit(f"Invalid playback.mode={mode!r}; use real or simulate.")
 
-    sync_audio = bool(playback.get("sync_audio", True)) and not args.no_audio
-    realsense_enabled = bool(realsense.get("enabled", True)) if args.realsense is None else bool(args.realsense)
+    experiment_mode = int(args.experiment_mode)
+    sync_audio = experiment_mode in {1, 3, 4} and not args.no_audio
+    if experiment_mode == 1 and args.no_audio:
+        raise SystemExit("Experiment mode 1 requires audio; remove --no-audio.")
+    realsense_enabled = bool(realsense.get("enabled", False)) if args.realsense is None else bool(args.realsense)
     if mode == "simulate" and args.realsense is None:
         realsense_enabled = False
+    active_side = str(autd.get("active_side", "left")).strip().lower()
+    if active_side not in {"left", "right", "both"}:
+        raise SystemExit(
+            f"Invalid autd.active_side={active_side!r}; use left, right, or both."
+        )
     return Settings(
         motion_json=motion_json,
         audio_wav=audio_wav,
         mode=mode,
+        experiment_mode=experiment_mode,
+        autd_start_delay_s=0.5 if experiment_mode == 4 else 0.0,
         start_s=float(playback.get("start_s", 0.0) if args.start_s is None else args.start_s),
         duration_s=float(playback.get("duration_s", 0.0) if args.duration_s is None else args.duration_s),
         update_hz=max(0.5, float(playback.get("update_hz", 8.0))),
         sync_audio=sync_audio,
+        loop_enabled=bool(playback.get("loop", True)) and not args.no_loop,
+        loop_interval_s=max(0.0, float(playback.get("loop_interval_s", 0.5))),
         preferred_frames=max(16, int(autd.get("preferred_frames", 96))),
-        intensity_scale=max(0.0, float(autd.get("intensity_scale", 1.0))),
-        max_intensity=min(255, max(0, int(autd.get("max_intensity", 255)))),
+        stroke_distance_mm=max(1.0, float(autd.get("stroke_distance_mm", 150.0))),
+        active_side=active_side,
         max_consecutive_failures=max(1, int(autd.get("max_consecutive_failures", 5))),
+        response_timeout_ms=max(1, int(autd.get("response_timeout_ms", 1000))),
+        expected_send_latency_s=max(0.0, float(autd.get("expected_send_latency_s", 1.5))),
         base_z_mm=float(autd.get("base_z_mm", 250.0)),
+        fixed_arm_z_mm=float(autd.get("fixed_arm_z_mm", 300.0)),
         right_center_x_mm=float(autd.get("right_center_x_mm", 0.0)),
         right_center_y_mm=float(autd.get("right_center_y_mm", 100.0)),
         left_center_x_mm=float(autd.get("left_center_x_mm", 0.0)),
@@ -775,6 +881,7 @@ def load_settings(args: argparse.Namespace) -> Settings:
         audio_device=normalize_audio_device(audio.get("device", None)),
         audio_backend=str(audio.get("backend", "auto")).strip().lower() or "auto",
         audio_volume=max(0.0, float(audio.get("volume", 1.0))),
+        audio_pan=float(np.clip(float(audio.get("pan", 0.0)), -1.0, 1.0)),
     )
 
 
@@ -815,38 +922,39 @@ def normalize_audio_device(device: int | str | None) -> int | str | None:
 
 
 def load_wav_pcm(path: Path) -> tuple[np.ndarray, int, int]:
-    with wave.open(str(path), "rb") as wav:
-        channels = wav.getnchannels()
-        sample_width = wav.getsampwidth()
-        sample_rate = wav.getframerate()
-        raw = wav.readframes(wav.getnframes())
+    import warnings
 
-    if sample_width == 1:
-        data = (np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
-    elif sample_width == 2:
-        data = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
-    elif sample_width == 3:
-        bytes_ = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 3)
-        values = bytes_[:, 0].astype(np.int32) | (bytes_[:, 1].astype(np.int32) << 8) | (bytes_[:, 2].astype(np.int32) << 16)
-        values = np.where(values & 0x800000, values | ~0xFFFFFF, values)
-        data = values.astype(np.float32) / 8388608.0
-    elif sample_width == 4:
-        data = np.frombuffer(raw, dtype="<i4").astype(np.float32) / 2147483648.0
-    else:
-        raise RuntimeError(f"Unsupported WAV sample width: {sample_width}")
+    from scipy.io import wavfile
 
-    if channels > 1:
-        data = data.reshape(-1, channels)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", wavfile.WavFileWarning)
+        sample_rate, source = wavfile.read(str(path))
+
+    channels = 1 if source.ndim == 1 else int(source.shape[1])
+    if np.issubdtype(source.dtype, np.floating):
+        data = source.astype(np.float32)
+    elif source.dtype == np.uint8:
+        data = (source.astype(np.float32) - 128.0) / 128.0
+    elif np.issubdtype(source.dtype, np.signedinteger):
+        scale = float(2 ** (8 * source.dtype.itemsize - 1))
+        data = source.astype(np.float32) / scale
     else:
+        raise RuntimeError(f"Unsupported WAV sample type: {source.dtype}")
+
+    if data.ndim == 1:
         data = data.reshape(-1, 1)
-    return data.astype(np.float32), sample_rate, channels
+    return data, int(sample_rate), channels
 
 
 def read_wav_duration_s(path: Path) -> float:
-    with wave.open(str(path), "rb") as wav:
-        frames = wav.getnframes()
-        sample_rate = wav.getframerate()
-    return frames / sample_rate if sample_rate > 0 else 0.0
+    import warnings
+
+    from scipy.io import wavfile
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", wavfile.WavFileWarning)
+        sample_rate, source = wavfile.read(str(path), mmap=True)
+    return len(source) / sample_rate if sample_rate > 0 else 0.0
 
 
 def adapt_channels(samples: np.ndarray, output_channels: int) -> np.ndarray:
@@ -861,6 +969,39 @@ def adapt_channels(samples: np.ndarray, output_channels: int) -> np.ndarray:
         return samples[:, :output_channels]
     padding = np.zeros((len(samples), output_channels - source_channels), dtype=np.float32)
     return np.concatenate([samples, padding], axis=1)
+
+
+def apply_stereo_pan(samples: np.ndarray, pan: float) -> np.ndarray:
+    """Apply linear stereo pan: -1 is left-only, 0 is unchanged, +1 is right-only."""
+
+    if samples.ndim != 2 or samples.shape[1] < 2:
+        return samples
+    pan = float(np.clip(pan, -1.0, 1.0))
+    result = samples.copy()
+    result[:, 0] *= 1.0 if pan <= 0.0 else 1.0 - pan
+    result[:, 1] *= 1.0 if pan >= 0.0 else 1.0 + pan
+    return result
+
+
+def resample_audio(
+    samples: np.ndarray,
+    *,
+    source_sample_rate: int,
+    output_sample_rate: int,
+) -> np.ndarray:
+    if source_sample_rate == output_sample_rate:
+        return samples
+    from math import gcd
+
+    from scipy.signal import resample_poly
+
+    divisor = gcd(source_sample_rate, output_sample_rate)
+    return resample_poly(
+        samples,
+        output_sample_rate // divisor,
+        source_sample_rate // divisor,
+        axis=0,
+    ).astype(np.float32)
 
 
 def choose_stm_timing(requested_cycle_hz: float, preferred_frames: int) -> StmTiming:
@@ -912,16 +1053,138 @@ def compute_run_duration(settings: Settings, timeline: MotionTimeline, audio_dur
     return natural_duration
 
 
+def run_audio_only(
+    settings: Settings,
+    timeline: MotionTimeline,
+    audio_player: SoundDeviceAudioPlayer | AfplayAudioPlayer,
+) -> None:
+    run_duration = compute_run_duration(settings, timeline, audio_player.duration_s)
+    if run_duration <= 0:
+        raise SystemExit("Nothing to play: start_s is beyond the audio duration.")
+
+    output_latency_s = (
+        audio_player.output_latency_s
+        if isinstance(audio_player, SoundDeviceAudioPlayer)
+        else 0.0
+    )
+    audio_player.start(settings.start_s)
+    start_wall = time.perf_counter()
+    print(
+        "Experiment mode 1:",
+        "audio only",
+        f"start={settings.start_s:.3f}s",
+        f"duration={run_duration:.3f}s",
+    )
+    try:
+        while time.perf_counter() - start_wall < run_duration + output_latency_s:
+            if audio_has_finished(audio_player):
+                break
+            time.sleep(0.002)
+    except KeyboardInterrupt:
+        print("\nStopping audio playback...")
+        raise
+
+
+def start_haptics_and_audio(
+    settings: Settings,
+    controller: RealFrictionAUTD | SimulatedFrictionAUTD,
+    first_frame: MotionFrame,
+    audio_player: SoundDeviceAudioPlayer | AfplayAudioPlayer | None,
+    update_period: float,
+) -> float:
+    """Start the first haptic upload and audio with the requested physical offset."""
+
+    if audio_player is None:
+        if not timed_send(controller, first_frame, settings.start_s, update_period):
+            raise RuntimeError("Initial AUTD frame failed.")
+        return time.perf_counter()
+
+    if isinstance(controller, SimulatedFrictionAUTD):
+        audio_player.start(settings.start_s)
+        start_wall = time.perf_counter()
+        if settings.autd_start_delay_s > 0:
+            time.sleep(settings.autd_start_delay_s)
+        if not timed_send(controller, first_frame, settings.start_s, update_period):
+            raise RuntimeError("Initial simulated AUTD frame failed.")
+        return start_wall
+
+    result: dict[str, float | bool] = {}
+
+    def upload_first_haptic_frame() -> None:
+        result["ok"] = timed_send(
+            controller,
+            first_frame,
+            settings.start_s,
+            update_period,
+        )
+        result["finished_at"] = time.perf_counter()
+
+    upload_started_at = time.perf_counter()
+    upload_thread = threading.Thread(
+        target=upload_first_haptic_frame,
+        name="autd-initial-upload",
+    )
+    upload_thread.start()
+
+    output_latency_s = (
+        audio_player.output_latency_s
+        if isinstance(audio_player, SoundDeviceAudioPlayer)
+        else 0.0
+    )
+    audio_call_delay_s = max(
+        0.0,
+        controller.send_latency_s
+        - settings.autd_start_delay_s
+        - output_latency_s,
+    )
+    audio_deadline = upload_started_at + audio_call_delay_s
+    try:
+        while upload_thread.is_alive() and time.perf_counter() < audio_deadline:
+            time.sleep(0.001)
+        audio_player.start(settings.start_s)
+        audio_start_wall = time.perf_counter()
+    except BaseException:
+        upload_thread.join()
+        raise
+    upload_thread.join()
+    if not bool(result.get("ok", False)):
+        raise RuntimeError("Initial AUTD frame failed after audio start.")
+
+    haptic_started_at = float(result["finished_at"])
+    physical_audio_start = audio_start_wall + output_latency_s
+    measured_offset_s = haptic_started_at - physical_audio_start
+    print(
+        "Initial sync:",
+        f"target_autd_delay={settings.autd_start_delay_s:.3f}s",
+        f"measured_estimate={measured_offset_s:.3f}s",
+        f"audio_latency={output_latency_s:.3f}s",
+    )
+    return audio_start_wall
+
+
 def run_playback(
     settings: Settings,
     timeline: MotionTimeline,
     audio_player: SoundDeviceAudioPlayer | AfplayAudioPlayer | None,
 ) -> None:
     controller: RealFrictionAUTD | SimulatedFrictionAUTD
-    controller = SimulatedFrictionAUTD(timeline) if settings.mode == "simulate" else RealFrictionAUTD(settings, timeline)
+    controller = (
+        SimulatedFrictionAUTD(settings, timeline)
+        if settings.mode == "simulate"
+        else RealFrictionAUTD(settings, timeline)
+    )
 
     audio_duration = None if audio_player is None else audio_player.duration_s
     run_duration = compute_run_duration(settings, timeline, audio_duration)
+    output_latency_s = (
+        audio_player.output_latency_s
+        if isinstance(audio_player, SoundDeviceAudioPlayer)
+        else 0.0
+    )
+    total_run_duration = run_duration + max(
+        settings.autd_start_delay_s,
+        output_latency_s,
+    )
     if run_duration <= 0:
         raise SystemExit("Nothing to play: start_s is beyond the audio or timeline duration.")
 
@@ -931,35 +1194,61 @@ def run_playback(
 
     with controller:
         first_frame = timeline.sample(settings.start_s)
-        if not timed_send(controller, first_frame, settings.start_s, update_period):
-            raise RuntimeError("Initial AUTD frame failed; audio was not started.")
-
-        if audio_player is not None:
-            audio_player.start(settings.start_s)
-        start_wall = time.perf_counter()
-        next_update_s = update_period
+        start_wall = start_haptics_and_audio(
+            settings,
+            controller,
+            first_frame,
+            audio_player,
+            update_period,
+        )
+        next_update_s = settings.autd_start_delay_s + update_period
 
         print(
             "Synchronized playback:",
+            f"experiment_mode={settings.experiment_mode}",
             f"mode={settings.mode}",
             f"motion={settings.motion_json.name}",
             f"audio={settings.audio_wav.name if audio_player is not None else 'disabled'}",
             f"start={settings.start_s:.3f}s",
             f"duration={run_duration:.3f}s",
+            f"autd_delay={settings.autd_start_delay_s:.3f}s",
             f"update_hz={settings.update_hz:.2f}",
             f"realsense={'on' if settings.realsense_enabled else 'off'}",
+            f"autd_side={settings.active_side}",
+            f"intensity={MAX_AUTD_INTENSITY}",
+            f"stroke_distance={settings.stroke_distance_mm:.1f}mm",
         )
 
         try:
             while True:
                 elapsed = time.perf_counter() - start_wall
-                if elapsed >= run_duration:
+                if elapsed >= total_run_duration:
                     break
-                if audio_player is not None and audio_has_finished(audio_player):
+                if (
+                    audio_player is not None
+                    and settings.autd_start_delay_s <= 0.0
+                    and audio_has_finished(audio_player)
+                ):
                     break
 
                 if elapsed >= next_update_s:
-                    audio_time = settings.start_s + elapsed
+                    output_latency_s = (
+                        audio_player.output_latency_s
+                        if isinstance(audio_player, SoundDeviceAudioPlayer)
+                        else 0.0
+                    )
+                    activation_delay_s = (
+                        controller.send_latency_s
+                        if isinstance(controller, RealFrictionAUTD)
+                        else 0.0
+                    )
+                    audio_time = settings.start_s + max(
+                        0.0,
+                        elapsed
+                        + activation_delay_s
+                        - output_latency_s
+                        - settings.autd_start_delay_s,
+                    )
                     frame = timeline.sample(audio_time)
                     ok = timed_send(controller, frame, audio_time, update_period)
                     if ok:
@@ -970,11 +1259,17 @@ def run_playback(
                             raise RuntimeError(
                                 f"AUTD send failed {consecutive_failures} times in a row; stopping playback."
                             )
-                    next_update_s += update_period
+
+                    # A TwinCAT STM upload can take longer than one nominal
+                    # update period. Do not immediately replay missed sends;
+                    # UltraSleep likewise waits for the completed send before
+                    # starting its next 1 Hz update.
+                    next_update_s = (time.perf_counter() - start_wall) + update_period
 
                 time.sleep(0.002)
         except KeyboardInterrupt:
             print("\nStopping synchronized playback...")
+            raise
 
 
 def main() -> None:
@@ -992,30 +1287,71 @@ def main() -> None:
         f"audio={settings.audio_wav}",
         f"duration={timeline.duration_s:.3f}s",
     )
+    print(
+        "Experiment condition:",
+        {
+            1: "1 - audio only",
+            2: "2 - AUTD only",
+            3: "3 - synchronized audio + AUTD",
+            4: "4 - audio + AUTD delayed 500 ms",
+        }[settings.experiment_mode],
+    )
 
-    if settings.sync_audio:
-        audio_player: SoundDeviceAudioPlayer | AfplayAudioPlayer
-        run_duration = compute_run_duration(settings, timeline, read_wav_duration_s(settings.audio_wav))
-        backend = choose_audio_backend(settings)
-        if backend == "afplay":
-            audio_player = AfplayAudioPlayer(
-                settings.audio_wav,
-                volume=settings.audio_volume,
-                duration_s=run_duration,
-            )
-        elif backend == "sounddevice":
-            audio_player = SoundDeviceAudioPlayer(
-                settings.audio_wav,
-                device=settings.audio_device,
-                volume=settings.audio_volume,
-            )
-        else:
-            raise SystemExit(f"Invalid audio.backend={settings.audio_backend!r}; use afplay, sounddevice, or auto.")
+    cycle = 1
+    while True:
+        print(f"Playback cycle {cycle}.")
+        try:
+            if settings.sync_audio:
+                audio_player: SoundDeviceAudioPlayer | AfplayAudioPlayer
+                run_duration = compute_run_duration(
+                    settings,
+                    timeline,
+                    read_wav_duration_s(settings.audio_wav),
+                )
+                backend = choose_audio_backend(settings)
+                if backend == "afplay":
+                    audio_player = AfplayAudioPlayer(
+                        settings.audio_wav,
+                        volume=settings.audio_volume,
+                        duration_s=run_duration,
+                    )
+                elif backend == "sounddevice":
+                    audio_player = SoundDeviceAudioPlayer(
+                        settings.audio_wav,
+                        device=settings.audio_device,
+                        volume=settings.audio_volume,
+                        pan=settings.audio_pan,
+                    )
+                else:
+                    raise SystemExit(
+                        f"Invalid audio.backend={settings.audio_backend!r}; "
+                        "use afplay, sounddevice, or auto."
+                    )
 
-        with audio_player:
-            run_playback(settings, timeline, audio_player)
-    else:
-        run_playback(settings, timeline, None)
+                with audio_player:
+                    if settings.experiment_mode == 1:
+                        run_audio_only(settings, timeline, audio_player)
+                    else:
+                        run_playback(settings, timeline, audio_player)
+            else:
+                run_playback(settings, timeline, None)
+        except KeyboardInterrupt:
+            print("Loop playback stopped.")
+            return
+
+        if not settings.loop_enabled:
+            return
+
+        print(
+            f"Playback cycle {cycle} complete. "
+            f"Restarting in {settings.loop_interval_s:.1f}s..."
+        )
+        try:
+            time.sleep(settings.loop_interval_s)
+        except KeyboardInterrupt:
+            print("\nLoop playback stopped.")
+            return
+        cycle += 1
 
 
 def timed_send(
@@ -1029,6 +1365,8 @@ def timed_send(
     start = time.perf_counter()
     ok = controller.send(frame, audio_time_s)
     elapsed = time.perf_counter() - start
+    if ok and isinstance(controller, RealFrictionAUTD):
+        controller.observe_send_duration(elapsed)
     if (
         ok
         and not _SEND_SLOW_WARNING_PRINTED
@@ -1046,6 +1384,15 @@ def timed_send(
 
 
 def audio_has_finished(audio_player: SoundDeviceAudioPlayer | AfplayAudioPlayer) -> bool:
+    if isinstance(audio_player, SoundDeviceAudioPlayer):
+        if not audio_player.finished.is_set():
+            return False
+        if audio_player.finished_queued_at is None:
+            return True
+        return (
+            time.perf_counter() - audio_player.finished_queued_at
+            >= audio_player.output_latency_s
+        )
     if isinstance(audio_player, AfplayAudioPlayer) and audio_player.process is not None:
         return_code = audio_player.process.poll()
         if return_code is not None:
@@ -1062,6 +1409,9 @@ def choose_audio_backend(settings: Settings) -> str:
     backend = settings.audio_backend
     if backend == "auto":
         backend = "afplay" if shutil.which("afplay") is not None else "sounddevice"
+    if backend == "afplay" and abs(settings.audio_pan) > 1e-9:
+        print("audio.pan is set; using sounddevice for stereo panning.")
+        return "sounddevice"
     if backend == "afplay" and settings.start_s > 0.001:
         print("audio.backend=afplay cannot start from offset; using sounddevice instead.")
         return "sounddevice"

@@ -1,9 +1,23 @@
 # Start AUTD Server/TwinCAT first, then:
 cd FrictionAUTD
-python friction_play.py
 
-# Real mode starts the right/left RealSense trackers by default.
-# python friction_play.py --no-realsense
+# Experiment conditions:
+# 1 = audio only
+# 2 = left AUTD only
+# 3 = synchronized audio + left AUTD
+# 4 = audio + left AUTD delayed by 500 ms
+python friction_play.py 1
+python friction_play.py 2
+python friction_play.py 3
+python friction_play.py 4
+
+# Default: loop forever with a 0.5-second silent interval.
+# Play the sequence only once:
+# python friction_play.py --no-loop
+
+# Default mode does not start RealSense; it uses fixed arm positions at 300 mm.
+# Enable RealSense explicitly:
+# python friction_play.py --realsense
 
 # Simulate without AUTD hardware:
 # python friction_play.py --mode simulate
