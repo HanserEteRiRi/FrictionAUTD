@@ -1,15 +1,6 @@
 import numpy as np
 from dataclasses import dataclass
-from enum import Enum, auto
-try:
-    from pyautd3.link.simulator import Simulator
-except ModuleNotFoundError:
-    Simulator = None
-
-
-class LinkType(Enum):
-    TC = "tc"
-    SIM = "sim"
+from enum import Enum
 
 
 class SkinDetectionMethod(Enum):
@@ -50,7 +41,6 @@ LENGTH_STM_MM = 150
 Z_OFFSET = 5
 N_STM = 100
 
-LINK = LinkType.TC
 SKIN_DETECTION_METHOD = SkinDetectionMethod.KOLKUR
 ARM_STM_CALCURATION_METHOD = ArmSTMCalcurationMethod.WRIST_DEPTH
 

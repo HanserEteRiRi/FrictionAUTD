@@ -1,187 +1,356 @@
+"""AUTD firmware 0.13 UDP controller used by FrictionAUTD."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import importlib.metadata
 import time
-import os
+from collections.abc import Awaitable, Callable, Sequence
+from typing import Any, TypeVar
+
+import autd3_modulation as modulation
 import numpy as np
-from pyautd3 import (
-    AUTD3,
-    Silencer,
-    Controller,
-    SenderOption,
-    SpinSleeper,
-    EulerAngles,
-    rad,
-    Hz,
-    FixedCompletionTime,
-    FixedUpdateRate,
-    FociSTM,
-    ForceFan,
-    FocusOption,
-    SineOption,
-    SquareOption,
+from autd3 import Client, Duration, Frames, TransportOption
+from autd3.commands import (
+    ActivatePatternBank,
+    Clear,
+    ConfigFociStm,
+    Modulation,
+    Pattern,
+    SetOutputMask,
+    SetSilencer,
+    Synchronize,
+    WriteFociBuffer,
+    each,
 )
-try:
-    from pyautd3 import EmitIntensity
-except ImportError:  # pyautd3 >= 35 renamed EmitIntensity to Intensity.
-    from pyautd3 import Intensity as EmitIntensity
-from pyautd3.gain import Focus, Null
+from autd3.units import Hz, m, s
+from autd3.value import (
+    ControlPoint,
+    ControlPoints,
+    Intensity,
+    LoopBehavior,
+    PatternBank,
+    SamplingConfig,
+    SysTime,
+    TransitionMode,
+)
 
-# from pyautd3_link_soem import SOEM, SOEMOption, Status
-try:
-    from pyautd3.link.twincat import TwinCAT, RemoteTwinCAT
-except ImportError:  # pyautd3 >= 38 removed RemoteTwinCAT.
-    from pyautd3.link.twincat import TwinCAT
-
-    RemoteTwinCAT = None
-from pyautd3.utils import Duration
-from pyautd3.modulation import Sine, Static, Square
-from pyautd3 import Group, Device
-from dataclasses import dataclass
-try:
-    from pyautd3.link.simulator import Simulator
-except ModuleNotFoundError:
-    Simulator = None
-import config
-import math
+from array_geometry import build_geometry
 
 
-# def err_handler(slave: int, status: Status) -> None:
-#     print(f"slave [{slave}]: {status}")
-#     if status == Status.Lost():
-#         os._exit(-1)
+REQUIRED_SDK_VERSION = "0.13.0"
+REQUIRED_PACKAGES = (
+    "autd3",
+    "autd3-core",
+    "autd3-pattern",
+    "autd3-pattern-holo",
+    "autd3-modulation",
+)
+EXPECTED_DEVICE_COUNT = 18
+DEVICES_PER_SIDE = EXPECTED_DEVICE_COUNT // 2
+SOUND_SPEED = 340 * m / s
+T = TypeVar("T")
+
+
+def check_sdk_versions() -> None:
+    mismatches = []
+    for package in REQUIRED_PACKAGES:
+        try:
+            version = importlib.metadata.version(package)
+        except importlib.metadata.PackageNotFoundError:
+            version = "not installed"
+        if version != REQUIRED_SDK_VERSION:
+            mismatches.append(f"{package}={version}")
+    if mismatches:
+        details = ", ".join(mismatches)
+        raise RuntimeError(
+            f"AUTD SDK mismatch ({details}); run setup_fw013.cmd in FrictionAUTD."
+        )
+
+
+def constant_modulation() -> Modulation:
+    buffer = modulation.modulation_buffer()
+    modulation.constant(255, buffer)
+    return Modulation(SamplingConfig.FREQ_4K, buffer)
+
+
+def active_side_output_mask(geometry: Any, active_side: str) -> list[list[bool]]:
+    if active_side not in {"left", "right", "both"}:
+        raise ValueError(f"Invalid active_side={active_side!r}")
+    masks = geometry.output_mask_buffer()
+    for device_index, device_mask in enumerate(masks):
+        side = "right" if device_index < DEVICES_PER_SIDE else "left"
+        enabled = active_side == "both" or active_side == side
+        masks[device_index] = [enabled] * len(device_mask)
+    return masks
+
+
+def control_points(points: Sequence[np.ndarray], intensity: int) -> list[ControlPoints]:
+    emit_intensity = Intensity(min(255, max(0, int(intensity))))
+    return [
+        ControlPoints([ControlPoint(np.asarray(point, dtype=np.float64), 0)], emit_intensity)
+        for point in points
+    ]
+
+
+def foci_stm_preload_commands(
+    geometry: Any,
+    points_right: Sequence[np.ndarray],
+    points_left: Sequence[np.ndarray],
+    *,
+    sampling_hz: int,
+    active_side: str,
+    intensity: int = 255,
+    loop_behavior: Any = LoopBehavior.Once,
+) -> list[Any]:
+    """Build commands that stage a Foci STM in B1 without activating it."""
+
+    if len(points_right) != len(points_left) or len(points_right) < 2:
+        raise ValueError("Right and left Foci STM paths must have the same length >= 2.")
+    if sampling_hz <= 0 or 40_000 % sampling_hz != 0:
+        raise ValueError("sampling_hz must be a positive divisor of 40000.")
+
+    right = control_points(points_right, intensity)
+    left = control_points(points_left, intensity)
+    commands: list[Any] = [
+        SetOutputMask(active_side_output_mask(geometry, active_side)),
+        Pattern(geometry.phase_buffer(), Intensity.MIN),
+        constant_modulation(),
+    ]
+    chunk_size = WriteFociBuffer.max_len(1)
+    for start_index in range(0, len(right), chunk_size):
+        right_chunk = right[start_index : start_index + chunk_size]
+        left_chunk = left[start_index : start_index + chunk_size]
+        commands.append(
+            each(
+                lambda device, r=right_chunk, l=left_chunk, start=start_index: WriteFociBuffer(
+                    PatternBank.B1,
+                    start,
+                    r if device.idx() < DEVICES_PER_SIDE else l,
+                )
+            )
+        )
+    commands.append(
+        ConfigFociStm(
+            PatternBank.B1,
+            SamplingConfig(sampling_hz * Hz),
+            len(right),
+            1,
+            SOUND_SPEED,
+            loop_behavior,
+        )
+    )
+    return commands
+
+
+def validate_preload_offline(
+    points_right: Sequence[np.ndarray],
+    points_left: Sequence[np.ndarray],
+    *,
+    sampling_hz: int,
+    active_side: str,
+    intensity: int = 255,
+) -> int:
+    """Encode a complete preload without opening the UDP transport."""
+
+    check_sdk_versions()
+    geometry = build_geometry()
+    frame_count = 0
+    for command in foci_stm_preload_commands(
+        geometry,
+        points_right,
+        points_left,
+        sampling_hz=sampling_hz,
+        active_side=active_side,
+        intensity=intensity,
+    ):
+        frame_count += len(Frames.encode(geometry, command))
+    activation = ActivatePatternBank(
+        PatternBank.B1,
+        TransitionMode.SysTime(SysTime.from_nanos(10_000_000_000)),
+    )
+    frame_count += len(Frames.encode(geometry, activation))
+    return frame_count
 
 
 class AUTDManager:
-    def __init__(self, link="TwinCAT", enable_silencer=False, response_timeout_ms=1000):
-        self.n_device = config.N_DEVICE
-        w, h, l = AUTD3.DEVICE_WIDTH, AUTD3.DEVICE_HEIGHT, 5.08
+    """Synchronous facade over the SDK 0.13 asynchronous UDP Client."""
 
-        # dis, dis1, dis2, dis01, dis02 = 33, 35, 500, 33, 36  # distance of 2 sides
-        dis, dis1, dis2, dis01, dis02 = 33, 29.5, 37.5, 33, 36  # distance of 2 sides
-        x0, x1, x2 = -3 * w / 2, -w / 2, w / 2
-        y0, y1, y2 = -h / 2, h / 2 + dis1, h / 2 + dis1 + h / np.sqrt(2) - l
-        y00, y01 = -h / 2 - dis - h, -h / 2 - dis - h - dis01 - (h - l) / np.sqrt(2)
-        y02 = y01 + l
-        z00 = 4.1
-        z0, z1, z01, z02 = 0, dis2 + h / np.sqrt(2), (h - l) / np.sqrt(2), h / np.sqrt(2) + dis02 + h
-        print(z1, y2)
-        theta0, theta1, theta2 = 0 * rad, np.pi / 4 * rad, np.pi / 2 * rad
-        theta01, theta02 = -np.pi / 4 * rad, -np.pi / 2 * rad
-        geometry = [
-            AUTD3([x0, y0, z0]),
-            AUTD3([x1, y0, z0]),
-            AUTD3([x2, y0, z0]),
-            AUTD3([x0, y1, z00], EulerAngles.XYZ(theta1, theta0, theta0)),
-            AUTD3([x1, y1, z00], EulerAngles.XYZ(theta1, theta0, theta0)),
-            AUTD3([x2, y1, z00], EulerAngles.XYZ(theta1, theta0, theta0)),
-            AUTD3([x0, y2, z1], EulerAngles.XYZ(theta2, theta0, theta0)),
-            AUTD3([x1, y2, z1], EulerAngles.XYZ(theta2, theta0, theta0)),
-            AUTD3([x2, y2, z1], EulerAngles.XYZ(theta2, theta0, theta0)),
-            AUTD3([x0, y00, z0]),
-            AUTD3([x1, y00, z0]),
-            AUTD3([x2, y00, z0]),
-            AUTD3([x0, y01, z01], EulerAngles.XYZ(theta01, theta0, theta0)),
-            AUTD3([x1, y01, z01], EulerAngles.XYZ(theta01, theta0, theta0)),
-            AUTD3([x2, y01, z01], EulerAngles.XYZ(theta01, theta0, theta0)),
-            AUTD3([x0, y02, z02], EulerAngles.XYZ(theta02, theta0, theta0)),
-            AUTD3([x1, y02, z02], EulerAngles.XYZ(theta02, theta0, theta0)),
-            AUTD3([x2, y02, z02], EulerAngles.XYZ(theta02, theta0, theta0)),
-        ]
-        if link == config.LinkType.TC:
-            sender_option = SenderOption(
-                timeout=Duration.from_millis(max(1, int(response_timeout_ms)))
-            )
-            self.autd: Controller = Controller.open_with_option(
-                geometry,
-                TwinCAT(),
-                sender_option,
-                SpinSleeper(),
-            )
-            print(f"AUTD transport: TwinCAT response_timeout={int(response_timeout_ms)}ms")
-            print(self.autd.center)
-        elif link == config.LinkType.SIM:
-            if Simulator is None:
-                raise RuntimeError("pyautd3.link.simulator is not available in this pyautd3 version.")
-            self.autd: Controller = Controller[Simulator].open(
-                geometry,
-                Simulator("127.0.0.1:8080"),
-            )
-            print("specified simulator")
-        else:
-            print("------no link specified for autd----------")
-
-        if enable_silencer:
-            silencer = Silencer(
-                config=FixedCompletionTime(
-                    intensity=Duration.from_micros(25 * 2),
-                    phase=Duration.from_micros(25 * 3),
-                )
-            )
-            self.autd.send(silencer)
-        else:
-            self.autd.send(Silencer.disable())
-
-    def key_map(self, dev: Device) -> str | None:
-        if 0 <= dev.idx() < self.n_device:
-            half = self.n_device // 2
-            return "device_1" if dev.idx() < half else "device_2"
-        return None
-
-    def perform_irradiate(self, g, m):
-        self.autd.send((g, m))
-
-    def perform_double_irradiate(
+    def __init__(
         self,
-        g1=Focus(np.array([0, 0, 200]), option=FocusOption(intensity=EmitIntensity(255))),
-        g2=Focus(np.array([0, 50, 200]), option=FocusOption(intensity=EmitIntensity(255))),
-        # g2=Null(),
-        m=Static(),
-    ):
-        g = Group(
-            key_map=self.key_map,
-            data_map={"device_1": g1, "device_2": g2},
+        *,
+        iface: str | None = None,
+        response_timeout_ms: int = 1000,
+        validate_firmware: bool = True,
+    ) -> None:
+        check_sdk_versions()
+        self.geometry = build_geometry()
+        self._loop = asyncio.new_event_loop()
+        self._context: Any | None = None
+        self.client: Client | None = None
+        self._closed = False
+        option_kwargs: dict[str, Any] = {
+            "ack_timeout": Duration.from_millis(max(1, int(response_timeout_ms))),
+        }
+        if iface:
+            option_kwargs["iface"] = iface
+
+        try:
+            self._context = Client.open(self.geometry, TransportOption(**option_kwargs))
+            self.client = self._context.__enter__()
+            self._send(Clear())
+            if validate_firmware:
+                self._validate_firmware()
+            self._send(Synchronize())
+            self._send(SetSilencer())
+            print(
+                "AUTD transport: firmware-0.13 UDP/PTP",
+                f"iface={iface or 'auto'}",
+                f"ack_timeout={int(response_timeout_ms)}ms",
+            )
+        except BaseException:
+            self.close()
+            raise
+
+    async def _invoke_async(self, operation: Callable[[], Awaitable[T]]) -> T:
+        """Create and await an SDK Future while this manager's loop is running."""
+
+        return await operation()
+
+    def _run_async(self, operation: Callable[[], Awaitable[T]]) -> T:
+        return self._loop.run_until_complete(self._invoke_async(operation))
+
+    def _send(self, command: Any) -> Any:
+        if self.client is None:
+            raise RuntimeError("AUTD UDP client is not open.")
+        return self._run_async(lambda: self.client.send(command))
+
+    def _validate_firmware(self) -> None:
+        assert self.client is not None
+        versions = self._run_async(self.client.read_firmware_version)
+        if self.client.num_devices() != EXPECTED_DEVICE_COUNT or len(versions) != EXPECTED_DEVICE_COUNT:
+            raise RuntimeError(
+                f"Expected {EXPECTED_DEVICE_COUNT} AUTD devices, found {self.client.num_devices()}."
+            )
+        mismatches = []
+        for index, version in enumerate(versions):
+            for component, value in (("CPU", version.cpu), ("FPGA", version.fpga)):
+                actual = (value.major, value.minor, value.patch)
+                if actual != (0, 13, 0):
+                    mismatches.append(f"device {index:02d} {component}={actual[0]}.{actual[1]}.{actual[2]}")
+        if mismatches:
+            raise RuntimeError("Firmware 0.13.0 is required: " + ", ".join(mismatches))
+        print("AUTD firmware check: 18 devices, CPU/FPGA 0.13.0.")
+
+    def preload_foci_stm(
+        self,
+        points_right: Sequence[np.ndarray],
+        points_left: Sequence[np.ndarray],
+        *,
+        sampling_hz: int,
+        active_side: str,
+        intensity: int = 255,
+        loop_behavior: Any = LoopBehavior.Once,
+    ) -> None:
+        commands = foci_stm_preload_commands(
+            self.geometry,
+            points_right,
+            points_left,
+            sampling_hz=sampling_hz,
+            active_side=active_side,
+            intensity=intensity,
+            loop_behavior=loop_behavior,
         )
-        self.autd.send((g, m))
+        for command in commands:
+            self._send(command)
 
-    def stop(self):
-        self.autd.send(Null())
+    def schedule_foci_stm_start(self, lead_s: float) -> float:
+        if self.client is None:
+            raise RuntimeError("AUTD UDP client is not open.")
+        lead_s = max(0.25, float(lead_s))
+        for attempt in range(3):
+            wall_before = time.perf_counter()
+            device_now = self.client.device_time_now()
+            wall_after = time.perf_counter()
+            target = SysTime.from_nanos(device_now.sys_time + int(round(lead_s * 1_000_000_000)))
+            target_wall = 0.5 * (wall_before + wall_after) + lead_s
+            try:
+                self._send(ActivatePatternBank(PatternBank.B1, TransitionMode.SysTime(target)))
+            except Exception as exc:  # noqa: BLE001 - retry only a missed timestamp.
+                if "transition time" not in str(exc).lower() or attempt == 2:
+                    raise
+                lead_s *= 2.0
+                print(f"AUTD transition target missed; retrying with lead={lead_s:.3f}s.")
+                continue
+            if time.perf_counter() >= target_wall:
+                raise RuntimeError("Foci STM activation arrived after its scheduled UDP/PTP time.")
+            return target_wall
+        raise RuntimeError("Unable to schedule Foci STM activation.")
 
-    def close(self):
-        self.autd.close()
+    def start_foci_stm_immediate(self) -> float:
+        self._send(ActivatePatternBank(PatternBank.B1, TransitionMode.Immediate))
+        return time.perf_counter()
 
-    def fan(self, enable=True):
-        self.autd.send(ForceFan(lambda _: enable))
+    def stop(self) -> None:
+        if self.client is not None:
+            self._send(Pattern(self.geometry.phase_buffer(), Intensity.MIN))
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if self.client is not None:
+                try:
+                    self.stop()
+                except Exception as exc:  # noqa: BLE001 - still close the transport.
+                    print(f"AUTD stop warning: {exc}")
+        finally:
+            self.client = None
+            if self._context is not None:
+                try:
+                    self._context.__exit__(None, None, None)
+                finally:
+                    self._context = None
+            if not self._loop.is_closed():
+                self._loop.close()
 
 
-def main():
-    import config
-    from sleep_conditions import SleepCondition, HoloConfig, STMConfig, create_sleep_gain
+def _version_string(version: Any) -> str:
+    return f"{version.major}.{version.minor}.{version.patch}"
 
-    AUTDExp = AUTDManager(link=config.LINK, enable_silencer=True)
-    AUTDExp.autd.send(Silencer())
 
-    for _ in range(10):
-        holo_cfg = HoloConfig(div_x=1, div_y=1, length_x=0, length_y=0)
-        stm_pos_list_right = [(-200.0 * i / 100 + 100, 100, 420) + config.DEVICE_CENTER_RIGHT for i in range(100)]
-        stm_pos_list_left = [(-200.0 * i / 100 + 100, -100, 420) + config.DEVICE_CENTER_LEFT for i in range(100)]
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Check FrictionAUTD firmware-0.13 UDP connectivity.")
+    parser.add_argument("--iface", default="", help="Optional Windows Ethernet adapter name.")
+    parser.add_argument("--offline", action="store_true", help="Encode a small Foci STM without hardware.")
+    args = parser.parse_args()
+    if args.offline:
+        right = [np.array([-25.0, 100.0, 300.0]), np.array([25.0, 100.0, 300.0])]
+        left = [np.array([-25.0, -284.4, 300.0]), np.array([25.0, -284.4, 300.0])]
+        encoded = validate_preload_offline(
+            right,
+            left,
+            sampling_hz=200,
+            active_side="left",
+        )
+        print(f"Offline validation passed: {encoded} encoded UDP frames; no hardware opened.")
+        return
 
-        g1 = Focus(np.array([0, 50, 231] + config.DEVICE_CENTER_RIGHT), option=FocusOption(intensity=EmitIntensity(255)))
-        g2 = Focus(np.array([0, -50, 239] + config.DEVICE_CENTER_LEFT), option=FocusOption(intensity=EmitIntensity(255)))
-        m = Static()  # Sine(30 * Hz, SineOption())
-        # g1 = create_sleep_gain(
-        #     holo_config=holo_cfg,
-        #     stm_config=STMConfig(positions=stm_pos_list_right, frequency=config.FREQ_STM, z_offset=config.Z_OFFSET),
-        # )
-        # g2 = create_sleep_gain(
-        #     holo_config=holo_cfg,
-        #     stm_config=STMConfig(positions=stm_pos_list_left, frequency=config.FREQ_STM, z_offset=config.Z_OFFSET),
-        # )
-        AUTDExp.perform_double_irradiate(g1, g2, m)
-        input()
-        AUTDExp.stop()
-        time.sleep(1)  # 休憩時間
-
-    AUTDExp.close()
+    manager = AUTDManager(iface=args.iface or None)
+    try:
+        assert manager.client is not None
+        versions = manager._run_async(manager.client.read_firmware_version)
+        for index, version in enumerate(versions):
+            print(
+                f"Device {index:02d}: CPU {_version_string(version.cpu)}, "
+                f"FPGA {_version_string(version.fpga)}"
+            )
+        print("CHECK PASSED: UDP connection and all 18 firmware versions are valid.")
+    finally:
+        manager.close()
 
 
 if __name__ == "__main__":
-    # main_simulator()
     main()

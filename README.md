@@ -1,6 +1,6 @@
 # FrictionAUTD
 
-这是一个和 `AudioAUTD/` 隔离的摩擦声触觉项目。设备层已经重构为与 `UltraSleep` 相同的 18 台 AUTD 几何、TwinCAT 链路和 9+9 分组。
+这是一个和 `AudioAUTD/` 隔离的摩擦声触觉项目。设备层保留原来的 18 台 AUTD 几何和 9+9 分组，但已经迁移到固件 0.13.0 的 UDP Client，不再经过 TwinCAT 或 AUTD Server。
 
 当前核心逻辑是“摩擦声脉冲驱动焦点移动”：
 
@@ -20,8 +20,8 @@
 
 2. friction_play.py
    读取 JSON 中的 focus_x_mm，
-   生成左右同步 GainSTM，
-   驱动 UltraSleep 18 台 AUTD，并同步播放音频。
+   生成完整 FociSTM，并在播放前一次预加载，
+   通过 UDP/PTP 驱动 18 台 AUTD，并同步播放音频。
 
 3. friction_visualize.py
    根据 JSON 画出音量、onset、方向切换和焦点轨迹。
@@ -32,25 +32,59 @@
 
 ## 运行播放
 
-真实设备运行前，需要像 UltraSleep 一样启动 AUTD Server/TwinCAT，并确保 EtherCAT 设备顺序与 `autd_manager.py` 的 18 台 `geometry` 顺序一致。
+首次运行先建立 FrictionAUTD 自己的固件 0.13 环境；它不会修改旧 UltraSleep 环境：
 
-```bash
-cd /Users/mikieteriri/proj/AUTDtest/FrictionAUTD
-python friction_play.py
+```powershell
+cd "C:\Users\Ryosuke Mori\Documents\Python Scripts\FrictionAUTD"
+.\setup_fw013.cmd
+.\check_fw013.cmd
+```
+
+`check_fw013.cmd` 只连接并检查 18 台设备的 CPU/FPGA 是否都是 0.13.0，不启动刺激。若自动网卡选择失败，指定 Windows 网卡名称：
+
+```powershell
+.\check_fw013.cmd --iface "イーサネット"
+```
+
+检查通过后运行：
+
+```powershell
+.\.venv013\Scripts\python.exe friction_play.py 3
+```
+
+实验条件通过命令行数字选择：
+
+```text
+1  仅播放音频
+2  仅播放 AUTD
+3  音频与 AUTD 同步播放
+4  音频正常播放，AUTD 延迟 500 ms
+5  音频正常播放，AUTD 每段往返时间随机变化
+```
+
+条件 5 保持当前音频、总播放时间、150 mm 行程和最大强度不变。AUTD 与音频同时启动，但每次端点到端点的移动时长会在 `[condition_5]` 配置的范围内重新取值，从而有意打乱动作与声音的对应关系。生成器会主动避开条件 3 的端点到达时间，并在上传前验证两个条件的端点至少有 80% 以上错开；固定的 `random_seed` 使每次实验使用同一条随机轨迹。
+
+```toml
+[condition_5]
+min_stroke_duration_s = 0.30
+max_stroke_duration_s = 1.80
+random_seed = 5
+endpoint_desync_tolerance_s = 0.15
+minimum_desynchronized_endpoint_ratio = 0.80
 ```
 
 没有 AUTD 时可以模拟：
 
 ```bash
-python friction_play.py --mode simulate --no-audio --duration-s 2
+.\.venv013\Scripts\python.exe friction_play.py 2 --mode simulate --no-audio --duration-s 2
 ```
 
 默认读取 `config.toml`：
 
 ```toml
 [paths]
-motion_json = "analysis/asmr_friction_01h22m01s_01h22m20s_friction_motion.json"
-audio_wav = ""
+motion_json = "analysis/tokyo_university_kashiwa_campus_6_flux_friction_motion.json"
+audio_wav = "audio_files/tokyo_university_kashiwa_campus_6.wav"
 ```
 
 `audio_wav` 留空时，会自动使用 JSON 里的 `source_path`。
@@ -105,30 +139,30 @@ JSON 中最重要的字段：
 - `focus_x_mm`：播放时真正使用的焦点 x 坐标。
 - `jitter_mm`：保留兼容字段，但当前固定为 0。
 
-播放时，`friction_play.py` 不再根据 `cycle_hz` 自己生成正弦轨迹，而是直接采样 JSON 里的 `focus_x_mm`，并把接下来一个更新周期的轨迹打包成 `GainSTM` 发给 AUTD。
+播放时，`friction_play.py` 读取 JSON 的归一化焦点位置，重采样成 200 Hz 的完整 `FociSTM`，并在声音开始前一次上传到 AUTD。
 
 ## 重新分析音频并画图
 
 原始片段：
 
 ```bash
-cd /Users/mikieteriri/proj/AUTDtest/FrictionAUTD
-../.venv/bin/python friction_analyze.py \
+cd "C:\Users\Ryosuke Mori\Documents\Python Scripts\FrictionAUTD"
+.\.venv013\Scripts\python.exe friction_analyze.py \
   --wav audio_files/asmr_friction_01h22m01s_01h22m20s.wav \
   --plot
 
-../.venv/bin/python friction_visualize.py \
+.\.venv013\Scripts\python.exe friction_visualize.py \
   --json analysis/asmr_friction_01h22m01s_01h22m20s_friction_motion.json
 ```
 
 慢速片段：
 
 ```bash
-../.venv/bin/python friction_analyze.py \
+.\.venv013\Scripts\python.exe friction_analyze.py \
   --wav audio_files/asmr_friction_01h22m01s_01h22m20s_slow_0p5x.wav \
   --plot
 
-../.venv/bin/python friction_visualize.py \
+.\.venv013\Scripts\python.exe friction_visualize.py \
   --json analysis/asmr_friction_01h22m01s_01h22m20s_slow_0p5x_friction_motion.json
 ```
 
@@ -156,24 +190,26 @@ config.toml
   -> 读取 motion_json
   -> 找到对应 audio_wav
   -> 打开音频输出
-  -> 打开 UltraSleep AUTDManager
+  -> 通过 UDP Client 连接 18 台固件 0.13.0 AUTD
+  -> Clear / Synchronize / SetSilencer / 固定调制
   -> 从 JSON 采样 focus_x_mm
-  -> 生成左右同步 GainSTM
-  -> Group 一次发送给 0–8 和 9–17 号设备
-  -> 第一帧触觉发送成功后立刻播放音频
+  -> 将完整 Foci STM 分块写入 PatternBank.B1
+  -> 输出掩码保持非活动侧静默
+  -> 使用 PTP SysTime 定时激活 B1，同时按声卡延迟启动音频
 ```
 
-如果终端出现：
-
-```text
-Warning: AUTD send is slow
-```
-
-说明真实设备发送耗时已经接近当前更新周期。可以在 `config.toml` 里降低：
+默认自动选择有线网卡。如果连接失败，可在 `config.toml` 中设置：
 
 ```toml
-[playback]
-update_hz = 2.0
+[autd]
+iface = "イーサネット"
+```
+
+路径仍然以 200 Hz 在硬件中播放，播放期间 Python 不发送逐帧位置：
+
+```toml
+[autd]
+foci_stm_sampling_hz = 200
 ```
 
 ## 音频输出
@@ -181,7 +217,7 @@ update_hz = 2.0
 查看音频设备：
 
 ```bash
-../.venv/bin/python friction_play.py --list-audio-devices
+.\.venv013\Scripts\python.exe friction_play.py --list-audio-devices
 ```
 
 指定输出设备时，在 `config.toml` 中修改：

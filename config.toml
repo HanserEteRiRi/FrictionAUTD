@@ -24,20 +24,30 @@ start_s = 0.0
 # English: 0 means run until audio/JSON ends.
 duration_s = 0.0
 
-# 中文：每秒读取 JSON 并更新一次 AUTD 参数的次数。真实 AUTD 发送太频繁时会影响稳定性。
-# English: How often JSON parameters are sampled and resent to AUTD.
-# UltraSleep updates the AUTD trajectory at 1 Hz. Keep enough time between
-# TwinCAT confirmations for the 18-device STM upload to complete.
-update_hz = 1.0
-
-# 中文：发送真实 AUTD 前先启动音频输出流，第一帧触觉发送成功后立刻播放声音。
-# English: Pre-open audio output, then start audio immediately after the first haptic send.
+# English: Pre-open audio output and synchronize it with the preloaded FociSTM.
 sync_audio = true
 
 # English: Repeat the complete synchronized audio/haptic sequence forever.
 # AUTD and audio are stopped between cycles.
 loop = true
 loop_interval_s = 0.5
+
+[condition_5]
+# English: Condition 5 keeps the same total duration and spatial path, but
+# chooses each endpoint-to-endpoint stroke duration independently in this range.
+min_stroke_duration_s = 0.30
+max_stroke_duration_s = 1.80
+
+# English: Fixed seed makes the intentionally desynchronized path reproducible.
+random_seed = 5
+
+# English: An endpoint is considered separated from synchronized condition 3
+# when its arrival time differs by more than 150 ms from every mode-3 endpoint.
+endpoint_desync_tolerance_s = 0.15
+
+# English: Playback is rejected unless the endpoint separation ratio is
+# strictly greater than this value in both comparison directions.
+minimum_desynchronized_endpoint_ratio = 0.80
 
 [realsense]
 # English: RealSense is optional. By default the player uses fixed arm positions.
@@ -47,18 +57,21 @@ enabled = false
 startup_timeout_s = 0.0
 
 [autd]
-# 中文：设备连接、18 台几何和左右 9+9 分组完全使用 UltraSleep/config.py
-#       与 UltraSleep/autd_manager.py 的 TwinCAT 配置。
-# English: Link, 18-device geometry, and 9+9 grouping come from the copied
-#          UltraSleep config.py and autd_manager.py TwinCAT setup.
+# English: Firmware 0.13 uses its UDP Client directly; TwinCAT is not used.
+# Leave empty for automatic Ethernet adapter selection. If auto detection fails,
+# enter the Windows adapter name, for example: iface = "イーサネット"
+iface = ""
+
+# English: The 18-device geometry and cable order remain right 0..8, left 9..17.
 
 # English: device_1 (indices 0..8) is right; device_2 (indices 9..17) is left.
 # Keep the right group idle and play haptics only from the left AUTD group.
 active_side = "left"
 
-# 中文：首选 STM 帧数；程序会自动微调帧数/采样分频以满足 AUTD 的 40 kHz 约束。
-# English: Preferred STM frames; the program adjusts timing to satisfy AUTD's 40 kHz constraint.
-preferred_frames = 96
+# English: The entire JSON trajectory is resampled and uploaded once as FociSTM.
+# This rate must divide the 40 kHz ultrasound carrier exactly. At 200 Hz the
+# 51.88-second default clip contains 10376 points and differs by about 1.4 ms.
+foci_stm_sampling_hz = 200
 
 # 中文：整体强度倍率。1.0 表示直接使用 JSON 里的 intensity。
 # English: Fixed end-to-end travel. JSON controls only the normalized
@@ -67,17 +80,9 @@ stroke_distance_mm = 150.0
 
 # 中文：强度上限，真实 AUTD 最大为 255。
 
-# 中文：连续发送失败达到该次数时停止，避免假装仍在同步。
-# English: Stop after this many consecutive send failures.
-max_consecutive_failures = 5
-
-# pyautd3 33 defaults to 200 ms. A full 18-device GainSTM transfer can need
-# longer to receive a TwinCAT confirmation on this setup.
+# A complete Foci STM is transferred before playback starts. This is the UDP
+# acknowledgement timeout for one command, not a total-preload time limit.
 response_timeout_ms = 1000
-
-# English: Initial estimate used to compensate TwinCAT GainSTM upload latency.
-# The player updates this estimate from every successful real send.
-expected_send_latency_s = 1.5
 
 # 中文：分析 JSON 的 height_mm 原本是“单块 AUTD 平面上方高度”。在 UltraSleep
 #       的环绕阵列中，用 base_z_mm + height_mm 得到全局 z；默认 250 + 100 = 350 mm。
@@ -96,8 +101,8 @@ left_center_x_mm = 0.0
 left_center_y_mm = -100.0
 
 [audio]
-# 中文：macOS 自动使用 afplay；TwinCAT/Windows 环境自动使用 sounddevice。
-# English: Auto selects afplay on macOS and sounddevice in TwinCAT/Windows environments.
+# 中文：macOS 自动使用 afplay；Windows 环境自动使用 sounddevice。
+# English: Auto selects afplay on macOS and sounddevice on Windows.
 backend = "sounddevice"
 
 # 中文：音频输出设备。留空使用系统默认；也可以填 4 或设备名。

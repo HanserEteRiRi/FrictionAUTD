@@ -3,15 +3,17 @@
 中文：
     这是 FrictionAUTD 的新控制入口。它读取 friction_analyze.py 生成的
     *_friction_motion.json，把每一帧里的 intensity / focus_x_mm / length_mm /
-    height_mm 转换成 UltraSleep 18 台阵列上的左右同步 GainSTM，
-    并在第一帧触觉发送成功后立刻开始播放同一段音频。
+    height_mm 转换成 UltraSleep 18 台阵列上的完整 FociSTM，
+    完整轨迹会在播放前通过固件 0.13 UDP Client 一次上传，并按 PTP 设备时钟
+    与音频同步启动，不再使用 TwinCAT。
 
 English:
     This is the compact playback controller for FrictionAUTD. It reads the
     *_friction_motion.json produced by friction_analyze.py, maps every frame's
     intensity / focus_x_mm / length_mm / height_mm to synchronized
-    left/right GainSTM sequences on UltraSleep's 18-device geometry, and starts
-    audio playback immediately after the first haptic frame is sent.
+    a complete FociSTM trajectory on UltraSleep's 18-device geometry. The path
+    is preloaded once through the firmware-0.13 UDP Client and started on a
+    scheduled PTP device timestamp without TwinCAT.
 """
 
 from __future__ import annotations
@@ -23,7 +25,7 @@ import shutil
 import subprocess
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -65,8 +67,8 @@ class MotionFrame:
 
 
 @dataclass(frozen=True)
-class StmTiming:
-    """AUTD-compatible STM timing.
+class FociStmTiming:
+    """AUTD-compatible timing for one complete FociSTM path.
 
     中文：AUTD 要求 STM 采样频率能整除 40 kHz，所以不能随便发送 cycle_hz。
     English: AUTD requires STM sampling frequency to divide 40 kHz exactly.
@@ -75,7 +77,7 @@ class StmTiming:
     frame_count: int
     sampling_hz: int
     divide: int
-    cycle_hz: float
+    duration_s: float
 
 
 @dataclass(frozen=True)
@@ -87,16 +89,14 @@ class Settings:
     autd_start_delay_s: float
     start_s: float
     duration_s: float
-    update_hz: float
     sync_audio: bool
     loop_enabled: bool
     loop_interval_s: float
-    preferred_frames: int
+    foci_stm_sampling_hz: int
     stroke_distance_mm: float
     active_side: str
-    max_consecutive_failures: int
     response_timeout_ms: int
-    expected_send_latency_s: float
+    autd_iface: str | None
     base_z_mm: float
     fixed_arm_z_mm: float
     right_center_x_mm: float
@@ -109,9 +109,11 @@ class Settings:
     audio_device: int | str | None
     audio_volume: float
     audio_pan: float
-
-
-_SEND_SLOW_WARNING_PRINTED = False
+    condition_5_min_stroke_duration_s: float
+    condition_5_max_stroke_duration_s: float
+    condition_5_random_seed: int
+    condition_5_endpoint_desync_tolerance_s: float
+    condition_5_minimum_desynchronized_ratio: float
 
 
 class MotionTimeline:
@@ -186,7 +188,7 @@ class MotionTimeline:
         )
 
     def sample_many(self, start_s: float, duration_s: float, count: int) -> list[MotionFrame]:
-        """Sample a short future segment for one AUTD GainSTM upload."""
+        """Resample a timeline interval into uniformly spaced STM points."""
 
         count = max(1, int(count))
         if count == 1:
@@ -517,6 +519,197 @@ class RealSenseTrackerPair:
         self.threads = []
 
 
+def build_full_trajectory(
+    timeline: MotionTimeline,
+    start_s: float,
+    duration_s: float,
+    sampling_hz: int,
+    settings: Settings | None = None,
+) -> tuple[list[MotionFrame], FociStmTiming]:
+    frame_count = max(2, int(round(duration_s * sampling_hz)))
+    if frame_count > 65_536:
+        raise RuntimeError(
+            "The complete FociSTM exceeds the AUTD limit of 65536 points: "
+            f"{frame_count} points at {sampling_hz} Hz. "
+            "Lower autd.foci_stm_sampling_hz or shorten playback.duration_s."
+        )
+    actual_duration_s = frame_count / sampling_hz
+    frames = timeline.sample_many(start_s, actual_duration_s, frame_count)
+    if settings is not None and settings.experiment_mode == 5:
+        frames = build_condition_5_trajectory(
+            frames,
+            duration_s=actual_duration_s,
+            sampling_hz=sampling_hz,
+            minimum_duration_s=settings.condition_5_min_stroke_duration_s,
+            maximum_duration_s=settings.condition_5_max_stroke_duration_s,
+            random_seed=settings.condition_5_random_seed,
+            endpoint_desync_tolerance_s=settings.condition_5_endpoint_desync_tolerance_s,
+            minimum_desynchronized_ratio=settings.condition_5_minimum_desynchronized_ratio,
+        )
+    return frames, FociStmTiming(
+        frame_count=frame_count,
+        sampling_hz=sampling_hz,
+        divide=ULTRASOUND_FREQ_HZ // sampling_hz,
+        duration_s=actual_duration_s,
+    )
+
+
+def build_condition_5_trajectory(
+    source_frames: list[MotionFrame],
+    *,
+    duration_s: float,
+    sampling_hz: int,
+    minimum_duration_s: float,
+    maximum_duration_s: float,
+    random_seed: int,
+    endpoint_desync_tolerance_s: float,
+    minimum_desynchronized_ratio: float,
+) -> list[MotionFrame]:
+    """Create a reproducible stroke sequence whose endpoint times avoid mode 3."""
+
+    rng = np.random.default_rng(random_seed)
+    relative_times = np.arange(len(source_frames), dtype=np.float64) / sampling_hz
+    positions = np.empty(len(source_frames), dtype=np.float64)
+    directions = np.empty(len(source_frames), dtype=np.float64)
+    onset_events = np.zeros(len(source_frames), dtype=bool)
+
+    synchronized_event_indices = np.flatnonzero(
+        np.fromiter((frame.onset_event for frame in source_frames), dtype=bool)
+    )
+    if len(synchronized_event_indices) > 1:
+        synchronized_event_indices = synchronized_event_indices[
+            np.r_[True, np.diff(synchronized_event_indices) > 1]
+        ]
+    synchronized_event_times = relative_times[synchronized_event_indices]
+    synchronized_endpoint_times = synchronized_event_times[1:]
+    initial_hold_s = (
+        min(duration_s, max(0.0, float(synchronized_event_times[0])))
+        if len(synchronized_event_times) > 0
+        else 0.0
+    )
+    start_unit = -1.0 if source_frames[0].stroke_position_unit <= 0.0 else 1.0
+    end_unit = -start_unit
+    direction = 1.0 if end_unit > start_unit else -1.0
+    positions.fill(start_unit)
+    directions.fill(direction)
+
+    stroke_durations: list[float] = []
+    stroke_start_s = initial_hold_s
+    while stroke_start_s < duration_s:
+        duration_candidates = rng.uniform(minimum_duration_s, maximum_duration_s, size=256)
+        candidate_endpoint_times = stroke_start_s + duration_candidates
+        completed_candidates = candidate_endpoint_times < duration_s
+        if len(synchronized_endpoint_times) > 0 and np.any(completed_candidates):
+            nearest_synchronized_gap = np.min(
+                np.abs(
+                    candidate_endpoint_times[:, np.newaxis]
+                    - synchronized_endpoint_times[np.newaxis, :]
+                ),
+                axis=1,
+            )
+            # Account for one STM sample of timestamp quantization when selecting
+            # endpoint times that are clearly separated from synchronized mode.
+            required_gap_s = endpoint_desync_tolerance_s + 1.0 / sampling_hz
+            valid_candidates = np.flatnonzero(
+                (~completed_candidates) | (nearest_synchronized_gap > required_gap_s)
+            )
+            candidate_index = (
+                int(valid_candidates[0])
+                if len(valid_candidates) > 0
+                else int(np.argmax(nearest_synchronized_gap))
+            )
+        else:
+            candidate_index = 0
+        stroke_duration_s = float(duration_candidates[candidate_index])
+        stroke_durations.append(stroke_duration_s)
+        stroke_end_s = stroke_start_s + stroke_duration_s
+        active = (relative_times >= stroke_start_s) & (relative_times < stroke_end_s)
+        u = np.clip(
+            (relative_times[active] - stroke_start_s) / stroke_duration_s,
+            0.0,
+            1.0,
+        )
+        ease = 0.5 - 0.5 * np.cos(np.pi * u)
+        positions[active] = start_unit + (end_unit - start_unit) * ease
+        directions[active] = direction
+        first_index = int(np.searchsorted(relative_times, stroke_start_s, side="left"))
+        if first_index < len(onset_events):
+            onset_events[first_index] = True
+
+        stroke_start_s = stroke_end_s
+        start_unit, end_unit = end_unit, start_unit
+        direction = -direction
+
+    generated_event_indices = np.flatnonzero(onset_events)
+    generated_endpoint_times = relative_times[generated_event_indices[1:]]
+    completed_stroke_durations = np.diff(relative_times[generated_event_indices])
+    paired_stroke_count = 2 * (len(completed_stroke_durations) // 2)
+    if paired_stroke_count > 0:
+        cycle_durations = completed_stroke_durations[:paired_stroke_count].reshape(-1, 2).sum(axis=1)
+        cycle_frequency_text = f"{1.0 / cycle_durations.max():.3f}..{1.0 / cycle_durations.min():.3f}Hz"
+    else:
+        cycle_frequency_text = "n/a"
+
+    def unmatched_ratio(first: np.ndarray, second: np.ndarray) -> float:
+        if len(first) == 0 or len(second) == 0:
+            return 1.0
+        nearest_gap = np.min(
+            np.abs(first[:, np.newaxis] - second[np.newaxis, :]),
+            axis=1,
+        )
+        return float(np.mean(nearest_gap > endpoint_desync_tolerance_s))
+
+    generated_to_synchronized_ratio = unmatched_ratio(
+        generated_endpoint_times,
+        synchronized_endpoint_times,
+    )
+    synchronized_to_generated_ratio = unmatched_ratio(
+        synchronized_endpoint_times,
+        generated_endpoint_times,
+    )
+    observed_desynchronized_ratio = min(
+        generated_to_synchronized_ratio,
+        synchronized_to_generated_ratio,
+    )
+    if observed_desynchronized_ratio <= minimum_desynchronized_ratio:
+        raise RuntimeError(
+            "Condition 5 could not create a sufficiently desynchronized trajectory: "
+            f"observed={observed_desynchronized_ratio:.1%}, "
+            f"required>{minimum_desynchronized_ratio:.1%}, "
+            f"endpoint_tolerance={endpoint_desync_tolerance_s:.3f}s. "
+            "Widen condition_5 stroke duration range or lower the endpoint tolerance."
+        )
+
+    result = [
+        replace(
+            frame,
+            focus_x_mm=0.5 * frame.length_mm * float(position),
+            stroke_position_unit=float(position),
+            stroke_direction=float(direction_value),
+            onset_event=bool(onset),
+        )
+        for frame, position, direction_value, onset in zip(
+            source_frames,
+            positions,
+            directions,
+            onset_events,
+        )
+    ]
+    print(
+        "Condition 5 randomized trajectory:",
+        f"seed={random_seed}",
+        f"stroke_duration={minimum_duration_s:.3f}..{maximum_duration_s:.3f}s",
+        f"actual_cycle_hz={cycle_frequency_text}",
+        f"strokes={len(stroke_durations)}",
+        f"initial_hold={initial_hold_s:.3f}s",
+        f"total={duration_s:.3f}s",
+        f"endpoint_desync={observed_desynchronized_ratio:.1%}",
+        f"required>{minimum_desynchronized_ratio:.1%}",
+        f"tolerance={endpoint_desync_tolerance_s:.3f}s",
+    )
+    return result
+
+
 class SimulatedFrictionAUTD:
     """Terminal-only playback target.
 
@@ -527,6 +720,7 @@ class SimulatedFrictionAUTD:
     def __init__(self, settings: Settings, timeline: MotionTimeline) -> None:
         self.settings = settings
         self.timeline = timeline
+        self.timing: FociStmTiming | None = None
 
     def __enter__(self) -> "SimulatedFrictionAUTD":
         print("SIM mode: AUTD hardware is not opened.")
@@ -535,30 +729,39 @@ class SimulatedFrictionAUTD:
     def __exit__(self, _exc_type: object, _exc: object, _tb: object) -> None:
         self.close()
 
-    def send(self, frame: MotionFrame, _audio_time_s: float) -> bool:
-        x = 0.5 * self.settings.stroke_distance_mm * frame.stroke_position_unit
-        line = (
-            f"\rSIM t={frame.time_s:6.2f}s "
-            f"I={MAX_AUTD_INTENSITY:3d} "
-            f"x={x:7.2f}mm "
-            f"dir={frame.stroke_direction:+.0f} "
-            f"onset={'*' if frame.onset_event else ' '} "
-            f"length={self.settings.stroke_distance_mm:5.1f}mm "
-            f"height={frame.height_mm:5.1f}mm"
+    def preload(self, start_s: float, duration_s: float) -> FociStmTiming:
+        frames, self.timing = build_full_trajectory(
+            self.timeline,
+            start_s,
+            duration_s,
+            self.settings.foci_stm_sampling_hz,
+            self.settings,
         )
-        print(line, end="", flush=True)
-        return True
+        positions = np.asarray(
+            [0.5 * self.settings.stroke_distance_mm * frame.stroke_position_unit for frame in frames]
+        )
+        print(
+            "SIM FociSTM prepared:",
+            f"points={self.timing.frame_count}",
+            f"sampling_hz={self.timing.sampling_hz}",
+            f"duration={self.timing.duration_s:.3f}s",
+            f"x={positions.min():.1f}..{positions.max():.1f}mm",
+        )
+        return self.timing
+
+    def schedule_start(self, lead_s: float) -> float:
+        return time.perf_counter() + max(0.0, lead_s)
 
     def close(self) -> None:
         print("\nSIM stopped.")
 
 
 class RealFrictionAUTD:
-    """Drive UltraSleep's unchanged 18-device geometry from friction frames.
+    """Drive the unchanged 18-device geometry through firmware-0.13 UDP.
 
     Devices 0..8 render the right trajectory and devices 9..17 render the left
-    trajectory. Both GainSTM sequences share timing and phase, so the two
-    friction strokes start and move together.
+    trajectory. The complete path is preloaded once as FociSTM and then runs
+    entirely on the AUTD hardware clock.
     """
 
     def __init__(self, settings: Settings, timeline: MotionTimeline) -> None:
@@ -566,19 +769,15 @@ class RealFrictionAUTD:
         self.timeline = timeline
         self.autd = None
         self.realsense: RealSenseTrackerPair | None = None
-        self.last_frame: MotionFrame | None = None
-        self.last_timing: StmTiming | None = None
-        self.send_latency_s = settings.expected_send_latency_s
-        self.send_observations = 0
+        self.timing: FociStmTiming | None = None
         self.realsense_fallback_warned = False
 
     def __enter__(self) -> "RealFrictionAUTD":
-        import config
         from autd_manager import AUTDManager
 
         try:
             self.autd = AUTDManager(
-                link=config.LINK,
+                iface=self.settings.autd_iface,
                 response_timeout_ms=self.settings.response_timeout_ms,
             )
             if self.settings.realsense_enabled:
@@ -592,42 +791,41 @@ class RealFrictionAUTD:
     def __exit__(self, _exc_type: object, _exc: object, _tb: object) -> None:
         self.close()
 
-    def send(self, frame: MotionFrame, audio_time_s: float) -> bool:
+    def preload(self, start_s: float, duration_s: float) -> FociStmTiming:
         if self.autd is None:
             raise RuntimeError("AUTD controller is not opened.")
 
-        segment_duration_s = (1.0 / self.settings.update_hz) + self.send_latency_s
-        timing = choose_stm_timing(
-            1.0 / max(1e-6, segment_duration_s),
-            self.settings.preferred_frames,
+        frames, self.timing = build_full_trajectory(
+            self.timeline,
+            start_s,
+            duration_s,
+            self.settings.foci_stm_sampling_hz,
+            self.settings,
         )
-        segment_duration_s = 1.0 / max(1e-6, timing.cycle_hz)
-        frames = self.timeline.sample_many(audio_time_s, segment_duration_s, timing.frame_count)
-        gain_right, gain_left = self._make_gain_stms(frames, timing)
-        ok = self._send_gains(
-            gain_right,
-            gain_left,
-            label=(
-                f"t={frame.time_s:.2f}s "
-                f"I={MAX_AUTD_INTENSITY} "
-                f"x={0.5 * self.settings.stroke_distance_mm * frame.stroke_position_unit:.1f}"
-            ),
-        )
-        if ok:
-            self.last_frame = frame
-            self.last_timing = timing
-        return ok
+        points_right, points_left = self._trajectory_points(frames)
 
-    def observe_send_duration(self, duration_s: float) -> None:
-        duration_s = max(0.0, float(duration_s))
-        self.send_observations += 1
-        self.send_latency_s = 0.7 * self.send_latency_s + 0.3 * duration_s
-        if self.send_observations == 1:
-            print(
-                "AUTD sync calibrated:",
-                f"measured_send={duration_s:.3f}s",
-                f"prediction={self.send_latency_s:.3f}s",
-            )
+        print(
+            "Preloading complete FociSTM:",
+            f"points={self.timing.frame_count}",
+            f"sampling_hz={self.timing.sampling_hz}",
+            f"duration={self.timing.duration_s:.3f}s",
+        )
+        upload_started_at = time.perf_counter()
+        self.autd.preload_foci_stm(
+            points_right,
+            points_left,
+            sampling_hz=self.timing.sampling_hz,
+            active_side=self.settings.active_side,
+            intensity=MAX_AUTD_INTENSITY,
+        )
+        print(f"FociSTM preload complete: upload_time={time.perf_counter() - upload_started_at:.3f}s")
+        return self.timing
+
+    def schedule_start(self, lead_s: float) -> float:
+        if self.autd is None or self.timing is None:
+            raise RuntimeError("FociSTM must be preloaded before it can start.")
+
+        return self.autd.schedule_foci_stm_start(lead_s)
 
     def close(self) -> None:
         if self.realsense is not None:
@@ -640,7 +838,7 @@ class RealFrictionAUTD:
         try:
             try:
                 autd.stop()
-            except Exception as exc:  # noqa: BLE001 - cleanup must still close TwinCAT.
+            except Exception as exc:  # noqa: BLE001 - cleanup must still close UDP.
                 print(f"\nAUTD stop warning: {exc}")
         finally:
             try:
@@ -649,44 +847,35 @@ class RealFrictionAUTD:
                 print(f"\nAUTD close warning: {exc}")
             print("AUTD stopped.")
 
-    def _make_gain_stms(self, frames: list[MotionFrame], timing: StmTiming) -> tuple[Any, Any]:
+    def _trajectory_points(
+        self,
+        frames: list[MotionFrame],
+    ) -> tuple[list[np.ndarray], list[np.ndarray]]:
         import config
-        from pyautd3 import Focus, FocusOption, GainSTM, GainSTMMode, GainSTMOption, Hz
-        try:
-            from pyautd3 import EmitIntensity
-        except ImportError:  # EmitIntensity was renamed to Intensity in pyautd3 >= 35.
-            from pyautd3 import Intensity as EmitIntensity
 
         detected_paths = self._current_realsense_paths(config)
-
-        gains_right = []
-        gains_left = []
+        points_right: list[np.ndarray] = []
+        points_left: list[np.ndarray] = []
         for frame in frames:
             x = 0.5 * self.settings.stroke_distance_mm * frame.stroke_position_unit
             if detected_paths is None:
                 z = self.settings.fixed_arm_z_mm
-                point_right = (
-                    np.array(
-                        [
-                            self.settings.right_center_x_mm + x,
-                            self.settings.right_center_y_mm,
-                            z,
-                        ],
-                        dtype=np.float64,
-                    )
-                    + config.DEVICE_CENTER_RIGHT
-                )
-                point_left = (
-                    np.array(
-                        [
-                            self.settings.left_center_x_mm + x,
-                            self.settings.left_center_y_mm,
-                            z,
-                        ],
-                        dtype=np.float64,
-                    )
-                    + config.DEVICE_CENTER_LEFT
-                )
+                point_right = np.array(
+                    [
+                        self.settings.right_center_x_mm + x,
+                        self.settings.right_center_y_mm,
+                        z,
+                    ],
+                    dtype=np.float64,
+                ) + config.DEVICE_CENTER_RIGHT
+                point_left = np.array(
+                    [
+                        self.settings.left_center_x_mm + x,
+                        self.settings.left_center_y_mm,
+                        z,
+                    ],
+                    dtype=np.float64,
+                ) + config.DEVICE_CENTER_LEFT
             else:
                 path_right, path_left = detected_paths
                 point_right = friction_point_on_polyline(
@@ -699,16 +888,9 @@ class RealFrictionAUTD:
                     frame.stroke_position_unit,
                     self.settings.stroke_distance_mm,
                 )
-            option = FocusOption(intensity=EmitIntensity(MAX_AUTD_INTENSITY))
-            gains_right.append(Focus(point_right, option=option))
-            gains_left.append(Focus(point_left, option=option))
-
-        # Match UltraSleep: full phase/intensity STM with maximum focus intensity.
-        stm_option = GainSTMOption(mode=GainSTMMode.PhaseIntensityFull)
-        return (
-            GainSTM(gains=gains_right, config=timing.cycle_hz * Hz, option=stm_option),
-            GainSTM(gains=gains_left, config=timing.cycle_hz * Hz, option=stm_option),
-        )
+            points_right.append(point_right)
+            points_left.append(point_left)
+        return points_right, points_left
 
     def _current_realsense_paths(self, config_module: Any) -> tuple[np.ndarray, np.ndarray] | None:
         if self.realsense is None:
@@ -728,25 +910,6 @@ class RealFrictionAUTD:
         right_path[:, 2] -= config_module.Z_OFFSET
         left_path[:, 2] -= config_module.Z_OFFSET
         return right_path, left_path
-
-    def _send_gains(self, gain_right: Any, gain_left: Any, *, label: str) -> bool:
-        from pyautd3 import Static
-        from pyautd3.gain import Null
-
-        assert self.autd is not None
-        right_output = Null() if self.settings.active_side == "left" else gain_right
-        left_output = Null() if self.settings.active_side == "right" else gain_left
-        try:
-            self.autd.perform_double_irradiate(
-                g1=right_output,
-                g2=left_output,
-                m=Static(),
-            )
-            return True
-        except Exception as exc:  # noqa: BLE001 - pyautd3 raises several transport exceptions.
-            print(f"\nAUTD send failed {label}: {exc}")
-            return False
-
 
 def valid_realsense_path(positions: list[np.ndarray]) -> np.ndarray | None:
     if not positions:
@@ -796,9 +959,12 @@ def parse_args() -> argparse.Namespace:
         "experiment_mode",
         nargs="?",
         type=int,
-        choices=(1, 2, 3, 4),
+        choices=(1, 2, 3, 4, 5),
         default=3,
-        help="1=audio only, 2=AUTD only, 3=synchronized, 4=AUTD delayed 500 ms.",
+        help=(
+            "1=audio only, 2=AUTD only, 3=synchronized, "
+            "4=AUTD delayed 500 ms, 5=randomized AUTD stroke timing."
+        ),
     )
     parser.add_argument("--config", default=str(DEFAULT_CONFIG_PATH), help="TOML config path.")
     parser.add_argument("--mode", choices=["real", "simulate"], default="", help="Override config playback.mode.")
@@ -806,6 +972,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--wav", default="", help="Override config paths.audio_wav or JSON source_path.")
     parser.add_argument("--start-s", type=float, default=None, help="Override playback.start_s.")
     parser.add_argument("--duration-s", type=float, default=None, help="Override playback.duration_s.")
+    parser.add_argument(
+        "--iface",
+        default=None,
+        help="Override autd.iface with a Windows Ethernet adapter name.",
+    )
     parser.add_argument("--no-audio", action="store_true", help="Run haptics without synchronized audio.")
     parser.add_argument("--no-loop", action="store_true", help="Play once instead of repeating.")
     parser.add_argument("--realsense", dest="realsense", action="store_true", default=None, help="Force RealSense tracking on.")
@@ -822,6 +993,7 @@ def load_settings(args: argparse.Namespace) -> Settings:
     autd = config.get("autd", {})
     realsense = config.get("realsense", {})
     audio = config.get("audio", {})
+    condition_5 = config.get("condition_5", {})
 
     motion_json_value = args.json or str(paths.get("motion_json", ""))
     if not motion_json_value:
@@ -841,7 +1013,7 @@ def load_settings(args: argparse.Namespace) -> Settings:
         raise SystemExit(f"Invalid playback.mode={mode!r}; use real or simulate.")
 
     experiment_mode = int(args.experiment_mode)
-    sync_audio = experiment_mode in {1, 3, 4} and not args.no_audio
+    sync_audio = experiment_mode in {1, 3, 4, 5} and not args.no_audio
     if experiment_mode == 1 and args.no_audio:
         raise SystemExit("Experiment mode 1 requires audio; remove --no-audio.")
     realsense_enabled = bool(realsense.get("enabled", False)) if args.realsense is None else bool(args.realsense)
@@ -852,6 +1024,32 @@ def load_settings(args: argparse.Namespace) -> Settings:
         raise SystemExit(
             f"Invalid autd.active_side={active_side!r}; use left, right, or both."
         )
+    autd_iface_value = args.iface if args.iface is not None else autd.get("iface", "")
+    autd_iface = str(autd_iface_value).strip() or None
+    condition_5_min_duration = max(
+        0.05,
+        float(condition_5.get("min_stroke_duration_s", 0.30)),
+    )
+    condition_5_max_duration = max(
+        0.05,
+        float(condition_5.get("max_stroke_duration_s", 1.80)),
+    )
+    if condition_5_min_duration > condition_5_max_duration:
+        raise SystemExit(
+            "condition_5.min_stroke_duration_s must be less than or equal to "
+            "condition_5.max_stroke_duration_s."
+        )
+    condition_5_endpoint_tolerance = max(
+        0.0,
+        float(condition_5.get("endpoint_desync_tolerance_s", 0.15)),
+    )
+    condition_5_minimum_ratio = float(
+        condition_5.get("minimum_desynchronized_endpoint_ratio", 0.80)
+    )
+    if not 0.0 <= condition_5_minimum_ratio < 1.0:
+        raise SystemExit(
+            "condition_5.minimum_desynchronized_endpoint_ratio must be in [0.0, 1.0)."
+        )
     return Settings(
         motion_json=motion_json,
         audio_wav=audio_wav,
@@ -860,16 +1058,16 @@ def load_settings(args: argparse.Namespace) -> Settings:
         autd_start_delay_s=0.5 if experiment_mode == 4 else 0.0,
         start_s=float(playback.get("start_s", 0.0) if args.start_s is None else args.start_s),
         duration_s=float(playback.get("duration_s", 0.0) if args.duration_s is None else args.duration_s),
-        update_hz=max(0.5, float(playback.get("update_hz", 8.0))),
         sync_audio=sync_audio,
         loop_enabled=bool(playback.get("loop", True)) and not args.no_loop,
         loop_interval_s=max(0.0, float(playback.get("loop_interval_s", 0.5))),
-        preferred_frames=max(16, int(autd.get("preferred_frames", 96))),
+        foci_stm_sampling_hz=validate_foci_stm_sampling_hz(
+            int(autd.get("foci_stm_sampling_hz", 200))
+        ),
         stroke_distance_mm=max(1.0, float(autd.get("stroke_distance_mm", 150.0))),
         active_side=active_side,
-        max_consecutive_failures=max(1, int(autd.get("max_consecutive_failures", 5))),
         response_timeout_ms=max(1, int(autd.get("response_timeout_ms", 1000))),
-        expected_send_latency_s=max(0.0, float(autd.get("expected_send_latency_s", 1.5))),
+        autd_iface=autd_iface,
         base_z_mm=float(autd.get("base_z_mm", 250.0)),
         fixed_arm_z_mm=float(autd.get("fixed_arm_z_mm", 300.0)),
         right_center_x_mm=float(autd.get("right_center_x_mm", 0.0)),
@@ -882,6 +1080,11 @@ def load_settings(args: argparse.Namespace) -> Settings:
         audio_backend=str(audio.get("backend", "auto")).strip().lower() or "auto",
         audio_volume=max(0.0, float(audio.get("volume", 1.0))),
         audio_pan=float(np.clip(float(audio.get("pan", 0.0)), -1.0, 1.0)),
+        condition_5_min_stroke_duration_s=condition_5_min_duration,
+        condition_5_max_stroke_duration_s=condition_5_max_duration,
+        condition_5_random_seed=int(condition_5.get("random_seed", 5)),
+        condition_5_endpoint_desync_tolerance_s=condition_5_endpoint_tolerance,
+        condition_5_minimum_desynchronized_ratio=condition_5_minimum_ratio,
     )
 
 
@@ -890,6 +1093,16 @@ def read_toml(path: Path) -> dict[str, Any]:
         return {}
     with path.open("rb") as handle:
         return tomllib.load(handle)
+
+
+def validate_foci_stm_sampling_hz(value: int) -> int:
+    sampling_hz = int(value)
+    if sampling_hz <= 0 or ULTRASOUND_FREQ_HZ % sampling_hz != 0:
+        raise SystemExit(
+            "autd.foci_stm_sampling_hz must be a positive integer divisor "
+            f"of {ULTRASOUND_FREQ_HZ}; received {sampling_hz}."
+        )
+    return sampling_hz
 
 
 def resolve_path(path: Path, *, base: Path) -> Path:
@@ -1004,44 +1217,6 @@ def resample_audio(
     ).astype(np.float32)
 
 
-def choose_stm_timing(requested_cycle_hz: float, preferred_frames: int) -> StmTiming:
-    """Find a close STM loop frequency whose sampling rate divides 40 kHz."""
-
-    requested = max(0.05, float(requested_cycle_hz))
-    min_frames = max(16, preferred_frames - 64)
-    max_frames = max(min_frames, preferred_frames + 96)
-    valid_sampling_hz = [hz for hz in range(1, ULTRASOUND_FREQ_HZ + 1) if ULTRASOUND_FREQ_HZ % hz == 0]
-
-    best: tuple[float, int, int, float] | None = None
-    for frame_count in range(min_frames, max_frames + 1):
-        for sampling_hz in valid_sampling_hz:
-            cycle_hz = sampling_hz / frame_count
-            if cycle_hz < 0.05 or cycle_hz > 8.0:
-                continue
-            relative_error = abs(cycle_hz - requested) / requested
-            frame_penalty = abs(frame_count - preferred_frames) / max(1, preferred_frames) * 0.01
-            score = relative_error + frame_penalty
-            if best is None or score < best[0]:
-                best = (score, frame_count, sampling_hz, cycle_hz)
-
-    if best is None:
-        sampling_hz = 64
-        return StmTiming(
-            frame_count=preferred_frames,
-            sampling_hz=sampling_hz,
-            divide=ULTRASOUND_FREQ_HZ // sampling_hz,
-            cycle_hz=sampling_hz / preferred_frames,
-        )
-
-    _, frame_count, sampling_hz, cycle_hz = best
-    return StmTiming(
-        frame_count=frame_count,
-        sampling_hz=sampling_hz,
-        divide=ULTRASOUND_FREQ_HZ // sampling_hz,
-        cycle_hz=cycle_hz,
-    )
-
-
 def compute_run_duration(settings: Settings, timeline: MotionTimeline, audio_duration_s: float | None) -> float:
     remaining_timeline = max(0.0, timeline.duration_s - settings.start_s)
     candidates = [remaining_timeline]
@@ -1085,81 +1260,62 @@ def run_audio_only(
         raise
 
 
-def start_haptics_and_audio(
+def wait_until(deadline: float) -> None:
+    while True:
+        remaining = deadline - time.perf_counter()
+        if remaining <= 0.0:
+            return
+        time.sleep(min(0.002, remaining))
+
+
+def start_preloaded_haptics_and_audio(
     settings: Settings,
     controller: RealFrictionAUTD | SimulatedFrictionAUTD,
-    first_frame: MotionFrame,
     audio_player: SoundDeviceAudioPlayer | AfplayAudioPlayer | None,
-    update_period: float,
-) -> float:
-    """Start the first haptic upload and audio with the requested physical offset."""
+) -> tuple[float | None, float]:
+    """Schedule the preloaded FociSTM and align audio to its hardware start."""
 
-    if audio_player is None:
-        if not timed_send(controller, first_frame, settings.start_s, update_period):
-            raise RuntimeError("Initial AUTD frame failed.")
-        return time.perf_counter()
-
-    if isinstance(controller, SimulatedFrictionAUTD):
-        audio_player.start(settings.start_s)
-        start_wall = time.perf_counter()
-        if settings.autd_start_delay_s > 0:
-            time.sleep(settings.autd_start_delay_s)
-        if not timed_send(controller, first_frame, settings.start_s, update_period):
-            raise RuntimeError("Initial simulated AUTD frame failed.")
-        return start_wall
-
-    result: dict[str, float | bool] = {}
-
-    def upload_first_haptic_frame() -> None:
-        result["ok"] = timed_send(
-            controller,
-            first_frame,
-            settings.start_s,
-            update_period,
-        )
-        result["finished_at"] = time.perf_counter()
-
-    upload_started_at = time.perf_counter()
-    upload_thread = threading.Thread(
-        target=upload_first_haptic_frame,
-        name="autd-initial-upload",
+    transition_safety_lead_s = max(
+        1.0,
+        settings.response_timeout_ms / 1000.0 + 0.25,
     )
-    upload_thread.start()
+    if audio_player is None:
+        haptic_start_wall = controller.schedule_start(transition_safety_lead_s)
+        print(
+            "FociSTM scheduled for AUTD-only playback:",
+            f"starts_in={max(0.0, haptic_start_wall - time.perf_counter()):.3f}s",
+        )
+        return None, haptic_start_wall
 
     output_latency_s = (
         audio_player.output_latency_s
         if isinstance(audio_player, SoundDeviceAudioPlayer)
         else 0.0
     )
-    audio_call_delay_s = max(
-        0.0,
-        controller.send_latency_s
-        - settings.autd_start_delay_s
-        - output_latency_s,
+    schedule_lead_s = max(
+        transition_safety_lead_s,
+        output_latency_s + settings.autd_start_delay_s + 0.25,
     )
-    audio_deadline = upload_started_at + audio_call_delay_s
-    try:
-        while upload_thread.is_alive() and time.perf_counter() < audio_deadline:
-            time.sleep(0.001)
-        audio_player.start(settings.start_s)
-        audio_start_wall = time.perf_counter()
-    except BaseException:
-        upload_thread.join()
-        raise
-    upload_thread.join()
-    if not bool(result.get("ok", False)):
-        raise RuntimeError("Initial AUTD frame failed after audio start.")
-
-    haptic_started_at = float(result["finished_at"])
-    physical_audio_start = audio_start_wall + output_latency_s
-    measured_offset_s = haptic_started_at - physical_audio_start
+    haptic_start_wall = controller.schedule_start(schedule_lead_s)
+    audio_call_deadline = (
+        haptic_start_wall
+        - settings.autd_start_delay_s
+        - output_latency_s
+    )
+    if audio_call_deadline <= time.perf_counter():
+        raise RuntimeError("Not enough time remains to align audio with the scheduled FociSTM start.")
+    wait_until(audio_call_deadline)
+    audio_player.start(settings.start_s)
+    audio_call_wall = time.perf_counter()
+    physical_audio_start = audio_call_wall + output_latency_s
+    estimated_offset_s = haptic_start_wall - physical_audio_start
     print(
-        "Initial sync:",
+        "Scheduled sync:",
         f"target_autd_delay={settings.autd_start_delay_s:.3f}s",
-        f"measured_estimate={measured_offset_s:.3f}s",
+        f"estimated_autd_delay={estimated_offset_s:.3f}s",
         f"audio_latency={output_latency_s:.3f}s",
     )
-    return audio_start_wall
+    return physical_audio_start, haptic_start_wall
 
 
 def run_playback(
@@ -1176,32 +1332,16 @@ def run_playback(
 
     audio_duration = None if audio_player is None else audio_player.duration_s
     run_duration = compute_run_duration(settings, timeline, audio_duration)
-    output_latency_s = (
-        audio_player.output_latency_s
-        if isinstance(audio_player, SoundDeviceAudioPlayer)
-        else 0.0
-    )
-    total_run_duration = run_duration + max(
-        settings.autd_start_delay_s,
-        output_latency_s,
-    )
     if run_duration <= 0:
         raise SystemExit("Nothing to play: start_s is beyond the audio or timeline duration.")
 
-    update_period = 1.0 / settings.update_hz
-    consecutive_failures = 0
-    global _SEND_SLOW_WARNING_PRINTED
-
     with controller:
-        first_frame = timeline.sample(settings.start_s)
-        start_wall = start_haptics_and_audio(
+        timing = controller.preload(settings.start_s, run_duration)
+        physical_audio_start, haptic_start_wall = start_preloaded_haptics_and_audio(
             settings,
             controller,
-            first_frame,
             audio_player,
-            update_period,
         )
-        next_update_s = settings.autd_start_delay_s + update_period
 
         print(
             "Synchronized playback:",
@@ -1212,7 +1352,10 @@ def run_playback(
             f"start={settings.start_s:.3f}s",
             f"duration={run_duration:.3f}s",
             f"autd_delay={settings.autd_start_delay_s:.3f}s",
-            f"update_hz={settings.update_hz:.2f}",
+            "stm=FociSTM",
+            "upload=complete-path-once",
+            f"points={timing.frame_count}",
+            f"sampling_hz={timing.sampling_hz}",
             f"realsense={'on' if settings.realsense_enabled else 'off'}",
             f"autd_side={settings.active_side}",
             f"intensity={MAX_AUTD_INTENSITY}",
@@ -1220,53 +1363,10 @@ def run_playback(
         )
 
         try:
-            while True:
-                elapsed = time.perf_counter() - start_wall
-                if elapsed >= total_run_duration:
-                    break
-                if (
-                    audio_player is not None
-                    and settings.autd_start_delay_s <= 0.0
-                    and audio_has_finished(audio_player)
-                ):
-                    break
-
-                if elapsed >= next_update_s:
-                    output_latency_s = (
-                        audio_player.output_latency_s
-                        if isinstance(audio_player, SoundDeviceAudioPlayer)
-                        else 0.0
-                    )
-                    activation_delay_s = (
-                        controller.send_latency_s
-                        if isinstance(controller, RealFrictionAUTD)
-                        else 0.0
-                    )
-                    audio_time = settings.start_s + max(
-                        0.0,
-                        elapsed
-                        + activation_delay_s
-                        - output_latency_s
-                        - settings.autd_start_delay_s,
-                    )
-                    frame = timeline.sample(audio_time)
-                    ok = timed_send(controller, frame, audio_time, update_period)
-                    if ok:
-                        consecutive_failures = 0
-                    else:
-                        consecutive_failures += 1
-                        if consecutive_failures >= settings.max_consecutive_failures:
-                            raise RuntimeError(
-                                f"AUTD send failed {consecutive_failures} times in a row; stopping playback."
-                            )
-
-                    # A TwinCAT STM upload can take longer than one nominal
-                    # update period. Do not immediately replay missed sends;
-                    # UltraSleep likewise waits for the completed send before
-                    # starting its next 1 Hz update.
-                    next_update_s = (time.perf_counter() - start_wall) + update_period
-
-                time.sleep(0.002)
+            finish_wall = haptic_start_wall + timing.duration_s
+            if physical_audio_start is not None:
+                finish_wall = max(finish_wall, physical_audio_start + run_duration)
+            wait_until(finish_wall)
         except KeyboardInterrupt:
             print("\nStopping synchronized playback...")
             raise
@@ -1294,6 +1394,7 @@ def main() -> None:
             2: "2 - AUTD only",
             3: "3 - synchronized audio + AUTD",
             4: "4 - audio + AUTD delayed 500 ms",
+            5: "5 - audio + randomized-timing AUTD",
         }[settings.experiment_mode],
     )
 
@@ -1352,35 +1453,6 @@ def main() -> None:
             print("\nLoop playback stopped.")
             return
         cycle += 1
-
-
-def timed_send(
-    controller: RealFrictionAUTD | SimulatedFrictionAUTD,
-    frame: MotionFrame,
-    audio_time_s: float,
-    update_period_s: float,
-) -> bool:
-    global _SEND_SLOW_WARNING_PRINTED
-
-    start = time.perf_counter()
-    ok = controller.send(frame, audio_time_s)
-    elapsed = time.perf_counter() - start
-    if ok and isinstance(controller, RealFrictionAUTD):
-        controller.observe_send_duration(elapsed)
-    if (
-        ok
-        and not _SEND_SLOW_WARNING_PRINTED
-        and not isinstance(controller, SimulatedFrictionAUTD)
-        and elapsed > update_period_s * 0.8
-    ):
-        print(
-            "\nWarning: AUTD send is slow:",
-            f"send_time={elapsed:.3f}s",
-            f"update_period={update_period_s:.3f}s.",
-            "Lower playback.update_hz in config.toml if this repeats.",
-        )
-        _SEND_SLOW_WARNING_PRINTED = True
-    return ok
 
 
 def audio_has_finished(audio_player: SoundDeviceAudioPlayer | AfplayAudioPlayer) -> bool:

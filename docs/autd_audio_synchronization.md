@@ -1,273 +1,155 @@
-# AUTD 与音频同步方案
+# AUTD FociSTM 与音频同步方案
 
-本文档说明 FrictionAUTD 如何减少 TwinCAT AUTD 触觉轨迹与 Windows
-音频播放之间的时间偏差。相关实现位于 `friction_play.py`，运行参数位于
-`config.toml`。
+## 目标
 
-## 1. 问题现象
+`friction_play.py` 同时播放两条时间轴：
 
-系统需要同时播放：
+- WAV 音频，由 `sounddevice`/PortAudio 输出；
+- JSON 焦点轨迹，由 AUTD 的 FociSTM 输出。
 
-- 左侧 AUTD 的 GainSTM 触觉轨迹；
-- 与该轨迹对应的 WAV 音频。
+实验模式 3 要求两者同时开始，模式 4 要求 AUTD 比声音晚 500 ms。模式 5
+保持相同起点和总时长，但随机改变每次 AUTD 往返移动的时间，从而有意破坏
+中间动作与声音事件的同步关系。
 
-最初的实现直接按固定频率读取 JSON、发送 GainSTM，然后启动或继续播放
-音频。实际运行时出现以下问题：
+## 旧方案的问题
 
-1. 一次 GainSTM 发送需要约 1.5 秒，但配置的更新周期只有 1 秒。
-2. 程序在发送前读取 JSON 时间，GainSTM 真正生效时该时间已经过期。
-3. Windows 音频设备自身存在输出缓冲延迟。
-4. 发送耗时超过更新周期后，旧实现可能立即追赶已经错过的更新。
-5. 高延迟 STM 发送期间，当前短 STM 可能重复循环，产生运动停顿或错位。
+旧实现把未来约 2 到 3 秒的 JSON 轨迹反复打包成 GainSTM，并在播放期间
+持续通过旧 TwinCAT 链路更新。一次上传本身可能需要约 1.5 秒，因此存在三个问题：
 
-一次实际测量结果如下：
+1. 每次上传耗时会改变下一段的实际生效时间；
+2. 相邻 STM 段会重采样和重新从索引 0 启动，边界可能跳动；
+3. 同步依赖发送耗时预测，传输抖动会直接变成音频/触觉误差。
 
-```text
-AUTD send:       约 1.554 s
-Audio device 3:  约 0.128 s
-Update period:   1.000 s
-```
+## 当前方案
 
-因此，只在代码中同时调用 `autd.send()` 和 `audio.start()` 并不能保证物理上
-同时到达使用者。
+### 1. 一次构建完整路径
 
-## 2. 时间模型
-
-系统分别测量两种延迟。
-
-### 2.1 AUTD 发送延迟
-
-`timed_send()` 使用 `time.perf_counter()` 测量一次完整 GainSTM 构造与
-TwinCAT 发送所需的时间。
-
-每次成功发送后，使用指数移动平均更新预测值：
+程序读取 JSON 的 `stroke_position_unit`，保持固定 150 mm 总行程：
 
 ```text
-predicted_send_latency =
-    0.7 * previous_prediction + 0.3 * measured_duration
+x = 75 mm * stroke_position_unit
 ```
 
-首次预测值来自 `config.toml`：
-
-```toml
-[autd]
-expected_send_latency_s = 1.5
-```
-
-启动后会输出校准信息：
+完整时间轴按 200 Hz 重采样。200 Hz 能精确整除 AUTD 的 40 kHz 载波：
 
 ```text
-AUTD sync calibrated: measured_send=1.554s prediction=1.516s
+divide = 40000 / 200 = 200
 ```
 
-### 2.2 音频输出延迟
-
-音频流使用 `sounddevice.OutputStream`。流创建完成后，程序读取 PortAudio
-报告的 `stream.latency`，而不是假设音频在 `start()` 返回时已经被听见。
-
-当前稳定使用的设备是 Realtek MME 输出设备 3：
-
-```toml
-[audio]
-backend = "sounddevice"
-device = 3
-```
-
-实际日志示例：
+默认 51.881 秒素材得到 10376 个 FociSTM 点：
 
 ```text
-Audio ready: ... latency=0.128s
+10376 / 200 Hz = 51.880 s
 ```
 
-曾测试 WDM-KS 设备 15。它报告约 10 ms 延迟，但在当前 Windows 驱动上
-调用 `start()` 时返回 `PaErrorCode -9999 / WdmSyncIoctl`，因此没有继续使用。
-设备选择以能够稳定启动为优先。
+与音频/JSON 的时长误差约 1.4 ms。点数低于 FociSTM 的 65536 点限制。
 
-## 3. 预测 GainSTM 生效时刻
+### 2. 双缓冲预加载
 
-发送下一段触觉数据前，程序不再使用当前墙钟时间直接采样 JSON，而是预测
-GainSTM 完成上传时音频已经播放到的位置。
+在播放前执行：
 
-使用的计算方式为：
+1. 在 `PatternBank.B0` 输出零强度 Pattern，保持预载期间静默；
+2. 通过 UDP 将完整焦点列分块写入非活动的 `PatternBank.B1`；
+3. 配置 B1 为 `LoopBehavior.Once`，只播放一次，不自动回绕。
+
+所以完整上传期间不会产生触觉，也不会消耗音频时间。上传耗时只影响实验开始前
+等待多久，不再影响播放中的同步。
+
+### 3. 预约硬件开始时间
+
+上传完成后，程序读取 `Client.device_time_now()`，通过：
 
 ```text
-predicted_audio_time =
-    start_time
-    + elapsed_wall_time
-    + predicted_send_latency
+ActivatePatternBank(
+    PatternBank.B1,
+    TransitionMode.SysTime(target_device_time),
+)
+```
+
+预约 FociSTM 在未来的 PTP 设备时钟时间启动。大数据已经提前上传，预约
+命令很小，因此不会把完整 STM 的传输时间混入起点误差。
+
+预约窗口至少为 `AUTD response_timeout + 250 ms`（默认 `1.25 s`）。模式 2 虽然
+没有音频需要对齐，也必须使用这个安全窗口，因为 `LoopBehavior.ONCE` 的有限循环
+不能使用立即切换。如果设备仍返回 transition-time 错误，程序会重新读取
+PTP 设备时钟、扩大窗口并重试，最多尝试三次。
+
+### 4. 补偿声卡输出延迟
+
+PortAudio 的 `stream.latency` 表示调用 `stream.start()` 后，声音到达输出端所需的
+估计时间。程序在以下时刻调用音频启动：
+
+```text
+audio_call_time =
+    scheduled_haptic_time
+    - requested_autd_delay
     - audio_output_latency
 ```
 
-其中：
+因此：
 
-- `elapsed_wall_time` 是本轮播放开始后的经过时间；
-- `predicted_send_latency` 是 AUTD 发送耗时的移动平均；
-- `audio_output_latency` 是 PortAudio 报告的输出缓冲延迟。
+- 模式 3：`requested_autd_delay = 0.0 s`；
+- 模式 4：`requested_autd_delay = 0.5 s`；
+- 模式 5：`requested_autd_delay = 0.0 s`，但动作节奏使用随机时间轴。
 
-这样，假设某次发送从音频时间 1.0 秒开始、需要 1.5 秒，程序会发送接近
-音频 2.5 秒处的触觉轨迹，而不是已经过期的 1.0 秒轨迹。
+### 5. 条件 5 的可复现不同步轨迹
 
-## 4. 延长每段 STM 的覆盖时间
+条件 5 保持音频不变，并继续使用 150 mm 空间行程和完整 FociSTM。第一个动作
+开始前的等待与原 JSON 相同；之后，每次端点到端点移动的持续时间从
+`0.30～1.80 s` 范围内随机取值。较短的单程时间提高高频段，较长的单程时间
+降低低频段；选择每段时间时仍会避开条件 3 的端点到达时间。
+默认随机种子为 `5`，因此每次运行得到相同轨迹，便于重复实验。
 
-如果每段 GainSTM 只覆盖一个 1 秒更新周期，而发送本身需要约 1.5 秒，
-上一段轨迹会在等待新数据期间重复。
+`endpoint_desync_tolerance_s = 0.15` 表示两个端点到达时间相差超过 150 ms 才
+算作错开。程序会同时计算“条件 5 到条件 3”和“条件 3 到条件 5”两个方向的最近
+端点差，并取较低比例；该结果必须严格大于
+`minimum_desynchronized_endpoint_ratio = 0.80`，否则拒绝播放。
 
-当前实现将每段轨迹的目标持续时间设为：
+当前默认素材实测两个方向均为 `100%`。实际完整往返频率约为
+`0.35～0.91 Hz`，原范围约为 `0.48～0.75 Hz`。FociSTM 仍为 10376 点、
+51.880 秒；最后一个动作在
+总时长边界直接截断，不会被压缩或突然加速。
 
-```text
-segment_duration =
-    update_period + predicted_send_latency
-```
+## 播放期间的行为
 
-例如：
+FociSTM 启动后，AUTD 根据自身 200 Hz 硬件时钟遍历全部点。Python 播放循环只
+等待结束时间，不再发送焦点、不再重采样分段，也不再根据 UDP 上传耗时追赶
+音频。
 
-```text
-update_period         = 1.0 s
-predicted_send_latency = 1.5 s
-segment_duration       = 2.5 s
-```
+## 能解决什么
 
-程序随后选择满足 AUTD 40 kHz 分频约束的 STM 参数。当前典型结果为：
+该方案可以解决：
 
-```text
-frame_count = 100
-sampling_hz = 40
-divide      = 1000
-cycle_hz    = 0.4
-duration    = 2.5 s
-```
+- GainSTM 分段之间的焦点跳跃；
+- 播放期间传输耗时变化造成的漂移；
+- 每段重新启动 STM 索引造成的轨迹紊乱；
+- 依赖约 1.5 秒发送耗时预测造成的起点不稳定。
 
-这仍然保持与 UltraSleep 相同的 100 帧量级、`PhaseIntensityFull` 模式、
-`Static()` 调制和强度 255，但每段轨迹能够覆盖等待下一次发送的时间。
+整段播放的硬件时长误差约 1.4 ms，不会随 52 秒播放继续累积。
 
-## 5. 避免积压发送
+## 仍然存在的误差
 
-旧调度方式按固定时间点递增：
+剩余误差主要来自声卡驱动报告的输出延迟是否准确。WDM/MME 设备的实际延迟可能
+与 PortAudio 报告值相差数毫秒到数十毫秒。PTP 预约可以稳定 AUTD 起点，
+但无法测量声音真正到达耳机振膜的时刻。
 
-```text
-next_update += update_period
-```
+正式实验前建议录制或测量一次声音和超声触觉的物理起点。如果发现固定偏差，应
+增加一个音频延迟校准参数；不要重新引入播放过程中的 STM 分段发送。
 
-当一次发送超过更新周期时，程序返回后会发现多个更新时间已经错过，并可能
-立即再次发送大数据。
-
-当前实现以发送完成时刻重新安排下一次更新：
-
-```text
-next_update =
-    current_time_after_send + update_period
-```
-
-因此系统不会为了追赶旧时间点而连续发送 GainSTM。
-
-## 6. 音频处理
-
-当前主 WAV 为 48 kHz 单声道。程序先复制为双声道、应用左声道偏置，
-然后检查所选设备是否支持该格式：
-
-- 支持时直接输出，不重采样；
-- 不支持时使用 `scipy.signal.resample_poly` 在内存中转换到设备默认采样率；
-- 原始 WAV 文件不会被修改。
-
-左声道偏置在音量处理前应用：
-
-```toml
-[audio]
-volume = 12.0
-pan = -0.8
-```
-
-`pan = -0.8` 表示左声道保持 100%，右声道衰减到约 20%。
-
-## 7. 循环播放
-
-每轮音频和触觉结束后：
-
-1. 音频流停止并关闭；
-2. AUTD 发送 `Null()` 并关闭当前控制器；
-3. 静默等待 0.5 秒；
-4. 下一轮重新打开并再次测量发送延迟。
-
-配置如下：
-
-```toml
-[playback]
-loop = true
-loop_interval_s = 0.5
-```
-
-使用 `Ctrl+C` 可以终止循环。使用以下命令可以只播放一次：
+## 运行命令
 
 ```powershell
-python friction_play.py --no-loop
+python friction_play.py 2  # 仅 AUTD
+python friction_play.py 3  # 声音与 AUTD 同步
+python friction_play.py 4  # AUTD 比声音晚 500 ms
+python friction_play.py 5  # 随机往返时间，产生有意不同步
 ```
 
-## 8. 当前运行参数
-
-与同步相关的主要配置为：
-
-```toml
-[playback]
-update_hz = 1.0
-sync_audio = true
-loop = true
-loop_interval_s = 0.5
-
-[autd]
-active_side = "left"
-response_timeout_ms = 1000
-expected_send_latency_s = 1.5
-stroke_distance_mm = 150.0
-
-[audio]
-backend = "sounddevice"
-device = 3
-volume = 12.0
-pan = -0.8
-```
-
-AUTD 输出保持：
+启动日志应包含：
 
 ```text
-active devices: left group, indices 9..17
-right group:    Null()
-modulation:     Static()
-STM mode:       PhaseIntensityFull
-intensity:      255
+Preloading complete FociSTM: points=10376 sampling_hz=200 duration=51.880s
+FociSTM preload complete: upload_time=...
+Scheduled sync: target_autd_delay=... estimated_autd_delay=...
+stm=FociSTM upload=complete-path-once
 ```
-
-## 9. 验证日志
-
-正常启动时应出现：
-
-```text
-Audio ready: ... latency=...
-AUTD transport: TwinCAT response_timeout=1000ms
-AUTD sync calibrated: measured_send=... prediction=...
-Audio started at 0.000s.
-Synchronized playback: ... autd_side=left intensity=255 ...
-```
-
-重点观察：
-
-- `measured_send` 是否在各轮之间大幅变化；
-- `Audio status` 是否报告 underflow；
-- 是否再次出现 `Failed to confirm the response from the device`；
-- 音频设备是否被 Windows 自动切换。
-
-## 10. 已知限制
-
-当前方案属于运行时延迟补偿，不是共享硬件时钟同步。
-
-首次 GainSTM 仍然需要完成上传后才调用 `audio.start()`。因此首次起点还可能
-存在约一个音频输出缓冲周期的触觉领先，当前设备约为 128 ms。后续更新会
-根据实际 AUTD 发送耗时和音频输出延迟进行补偿。
-
-若实验要求小于数毫秒的严格同步，下一步应使用 AUTD 的双 Segment：
-
-1. 将完整 GainSTM 预加载到非活动 Segment；
-2. 使用 EtherCAT `DcSysTime` 安排 Segment 切换；
-3. 让音频设备按同一目标时刻启动；
-4. 必要时通过麦克风与传感器实测物理输出时间并校准固定偏移。
-
-该方案复杂度更高，但可以消除首次大数据上传造成的不确定性。
