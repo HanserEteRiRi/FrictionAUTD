@@ -32,6 +32,26 @@
 
 ## 运行播放
 
+固定路径测试入口（独立于音频/JSON 实验）：
+
+```bash
+.venv013/bin/python friction.py test --offline
+.venv013/bin/python friction.py test
+```
+
+`test` 默认仅左侧输出，持续往返运动，直到按 Enter 或 Ctrl+C 停止。
+如需定时停止，可指定 `--duration-s 10`。
+路径沿全局 x 轴从 -25 到 +25 mm 往返，y 保持现有左右中心，单程 0.625 秒、
+整周期 1.25 秒。采用余弦缓动，端点减速，整周期平均速率 80 mm/s（非匀速）。
+40 kHz 载波、200 Hz/5 ms FociSTM、基础强度 255。
+
+10 Hz 正弦 AM 默认深度 25%，可用 `--am-depth 0.20` 到 `0.30` 调整。
+深度定义为 `(Amax-Amin)/(Amax+Amin)`，峰值归一化到 255；
+25% 时包络为 153..255，避免截幅失真。AM 使用 4 kHz 采样率，400 点一周期。
+
+焦点全局 z 固定为 300 mm，无需传入高度参数；这个值是阵列坐标高度，
+与皮肤的实际距离取决于皮肤摆放位置。网卡默认自动选择。
+
 首次运行先建立 FrictionAUTD 自己的固件 0.13 环境；它不会修改旧 UltraSleep 环境：
 
 ```powershell
@@ -45,6 +65,18 @@ cd "C:\Users\Ryosuke Mori\Documents\Python Scripts\FrictionAUTD"
 ```powershell
 .\check_fw013.cmd --iface "イーサネット"
 ```
+
+macOS Apple Silicon 上可使用 Python 3.11 建立独立环境。默认 `requirements.txt` 只安装固定 JSON 路径播放、音频分析和 AUTD 所需依赖；摄像头保持关闭，无需安装 `requirements-camera.txt`：
+
+```bash
+cd /Users/mikieteriri/proj/AUTDtest/FrictionAUTD
+python3.11 -m venv .venv013
+.venv013/bin/python -m pip install -r requirements.txt
+.venv013/bin/python autd_manager.py --offline
+.venv013/bin/python friction_play.py 2 --mode simulate --no-audio --duration-s 2 --no-loop
+```
+
+真实设备连接检查可执行 `.venv013/bin/python autd_manager.py`。需要 18 台设备的 CPU/FPGA 固件均为 0.13.0，且电脑的有线网卡连接到设备网络；此检查不会启动刺激。
 
 检查通过后运行：
 

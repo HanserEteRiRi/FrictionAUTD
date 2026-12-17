@@ -1,0 +1,5 @@
+# Optional camera tracking dependencies; fixed JSON playback does not need these.
+-r requirements.txt
+opencv-contrib-python==4.11.0.86
+mediapipe==0.10.14
+pyrealsense2>=2.55.1.6486
